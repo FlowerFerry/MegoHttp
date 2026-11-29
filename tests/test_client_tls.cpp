@@ -34,6 +34,20 @@ TEST_CASE("client refuses https when built without a TLS backend", "[tls][client
 
 #include "process_job.hpp"
 
+// The HTTPS fixture spawns a Python server through popen(). The process helpers
+// are Windows-specific, so the POSIX spellings keep this TU buildable on Linux
+// (compiled there, not run).
+#if defined(_WIN32)
+#   define MGHTTP_TEST_POPEN _popen
+#   define MGHTTP_TEST_PCLOSE _pclose
+#   define MGHTTP_TEST_GETPID() static_cast<unsigned long>(GetCurrentProcessId())
+#else
+#   include <unistd.h>
+#   define MGHTTP_TEST_POPEN popen
+#   define MGHTTP_TEST_PCLOSE pclose
+#   define MGHTTP_TEST_GETPID() static_cast<unsigned long>(::getpid())
+#endif
+
 using namespace megohttp;
 
 namespace {
@@ -66,10 +80,10 @@ public:
         // Lets the server exit if this test binary is force-killed: its
         // destructor never runs in that case.
         cmd += " --parent-pid ";
-        cmd += std::to_string(GetCurrentProcessId());
+        cmd += std::to_string(MGHTTP_TEST_GETPID());
         cmd += " ";
         cmd += extra;
-        pipe_ = _popen(cmd.c_str(), "r");
+        pipe_ = MGHTTP_TEST_POPEN(cmd.c_str(), "r");
         if (!pipe_) return false;
         char buf[160] = {0};
         if (!std::fgets(buf, sizeof buf, pipe_)) return false;
@@ -102,7 +116,7 @@ public:
         job_.close();
 #endif
         if (pipe_) {
-            _pclose(pipe_);
+            MGHTTP_TEST_PCLOSE(pipe_);
             pipe_ = nullptr;
         }
     }

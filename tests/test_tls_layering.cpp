@@ -42,6 +42,19 @@ TEST_CASE("tls layering is unavailable without a TLS backend", "[tls]") {
 #   include <unistd.h>
 #endif
 
+// The fixtures below spawn a Python server and read its READY line through a
+// pipe. The process-management half is Windows-shaped (taskkill), but this TU
+// still has to COMPILE on POSIX so the Linux CI can build the whole test tree;
+// it is not run there (the portable suite whitelist excludes it).
+#if defined(_WIN32)
+#   define MGHTTP_TEST_POPEN _popen
+#   define MGHTTP_TEST_PCLOSE _pclose
+#else
+#   include <csignal>
+#   define MGHTTP_TEST_POPEN popen
+#   define MGHTTP_TEST_PCLOSE pclose
+#endif
+
 using namespace megohttp;
 
 namespace {
@@ -159,7 +172,7 @@ private:
 
 // Runs a Python server script and reads its "READY ..." line, then kills it by
 // PID on destruction. The servers' accept loops never end on their own, so
-// _pclose() alone would block until the test binary is killed.
+// MGHTTP_TEST_PCLOSE() alone would block until the test binary is killed.
 //
 // Both server scripts take --parent-pid so they can exit by themselves when
 // this binary is force-killed; its destructor never runs in that case. The flag
@@ -184,7 +197,7 @@ public:
         cmd += script;
         cmd += "\" \"" + fixture_path(cert) + "\" \"" + fixture_path(key) + "\"";
         cmd += extra;
-        pipe_ = _popen(cmd.c_str(), "r");
+        pipe_ = MGHTTP_TEST_POPEN(cmd.c_str(), "r");
         if (!pipe_) return false;
         char buf[200] = {0};
         if (!std::fgets(buf, sizeof buf, pipe_)) return false;
@@ -214,7 +227,7 @@ public:
             kill += " >NUL 2>&1";
             std::system(kill.c_str());
         }
-        if (pipe_) { _pclose(pipe_); pipe_ = nullptr; }
+        if (pipe_) { MGHTTP_TEST_PCLOSE(pipe_); pipe_ = nullptr; }
     }
 
     PyServer() = default;

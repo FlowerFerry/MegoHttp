@@ -226,7 +226,21 @@ if(MGHTTP_BACKEND_LIBUV)
         elseif(WIN32)
             set(LIBUV_LIB "${LIBUV_ROOT}/${MGHTTP_DEP_BUILD}/libuv.a")
         else()
-            set(LIBUV_LIB "${LIBUV_ROOT}/${MGHTTP_DEP_BUILD}/libuv_a.a")
+            # libuv's CMake target is uv_a, but the produced file name depends on
+            # how OUTPUT_NAME was set in that release: 1.53.0 writes libuv.a,
+            # older layouts wrote libuv_a.a. Accept either instead of assuming.
+            set(LIBUV_LIB "")
+            foreach(_cand
+                    "${LIBUV_ROOT}/${MGHTTP_DEP_BUILD}/libuv.a"
+                    "${LIBUV_ROOT}/${MGHTTP_DEP_BUILD}/libuv_a.a")
+                if(EXISTS "${_cand}")
+                    set(LIBUV_LIB "${_cand}")
+                    break()
+                endif()
+            endforeach()
+            if(NOT LIBUV_LIB)
+                set(LIBUV_LIB "${LIBUV_ROOT}/${MGHTTP_DEP_BUILD}/libuv.a")
+            endif()
         endif()
         if(EXISTS "${LIBUV_LIB}")
             set(MGHTTP_LIBUV_AVAILABLE ON)
@@ -272,25 +286,41 @@ if(MGHTTP_TLS_MBEDTLS)
     set(MBEDTLS_ROOT "${MGHTTP_DEPS_DIR}/mbedtls-3.6.7")
     if(MSVC)
         set(MBEDTLS_LIB_DIR "${MBEDTLS_ROOT}/build_msvc/library/Release")
+        set(MBEDTLS_LIB_PREFIX "")
         set(MBEDTLS_LIB_SUFFIX ".lib")
     else()
-        # A non-MSVC build produces GNU archives in the same directory layout.
+        # A non-MSVC build produces GNU archives in the same directory layout,
+        # and those carry the `lib` prefix (libmbedtls.a). Assuming C's
+        # `mbedtls.a` made every Linux/macOS mbedTLS job fail at configure with
+        # "mbedTLS was not found".
         set(MBEDTLS_LIB_DIR "${MBEDTLS_ROOT}/build_mingw/library")
+        set(MBEDTLS_LIB_PREFIX "lib")
         set(MBEDTLS_LIB_SUFFIX ".a")
     endif()
 
+    # Accept either naming, so a differently-configured dependency tree still
+    # resolves instead of reporting a missing toolkit.
+    set(MBEDTLS_TLS_LIB "${MBEDTLS_LIB_DIR}/${MBEDTLS_LIB_PREFIX}mbedtls${MBEDTLS_LIB_SUFFIX}")
+    set(MBEDTLS_X509_LIB "${MBEDTLS_LIB_DIR}/${MBEDTLS_LIB_PREFIX}mbedx509${MBEDTLS_LIB_SUFFIX}")
+    set(MBEDTLS_CRYPTO_LIB "${MBEDTLS_LIB_DIR}/${MBEDTLS_LIB_PREFIX}mbedcrypto${MBEDTLS_LIB_SUFFIX}")
+    if(NOT EXISTS "${MBEDTLS_TLS_LIB}")
+        set(MBEDTLS_TLS_LIB "${MBEDTLS_LIB_DIR}/mbedtls${MBEDTLS_LIB_SUFFIX}")
+        set(MBEDTLS_X509_LIB "${MBEDTLS_LIB_DIR}/mbedx509${MBEDTLS_LIB_SUFFIX}")
+        set(MBEDTLS_CRYPTO_LIB "${MBEDTLS_LIB_DIR}/mbedcrypto${MBEDTLS_LIB_SUFFIX}")
+    endif()
+
     if(EXISTS "${MBEDTLS_ROOT}/include/mbedtls/ssl.h" AND
-       EXISTS "${MBEDTLS_LIB_DIR}/mbedtls${MBEDTLS_LIB_SUFFIX}")
+       EXISTS "${MBEDTLS_TLS_LIB}")
         set(MGHTTP_MBEDTLS_AVAILABLE ON)
         add_library(mbedtls_ext STATIC IMPORTED)
         set_target_properties(mbedtls_ext PROPERTIES
-            IMPORTED_LOCATION "${MBEDTLS_LIB_DIR}/mbedtls${MBEDTLS_LIB_SUFFIX}")
+            IMPORTED_LOCATION "${MBEDTLS_TLS_LIB}")
         add_library(mbedx509_ext STATIC IMPORTED)
         set_target_properties(mbedx509_ext PROPERTIES
-            IMPORTED_LOCATION "${MBEDTLS_LIB_DIR}/mbedx509${MBEDTLS_LIB_SUFFIX}")
+            IMPORTED_LOCATION "${MBEDTLS_X509_LIB}")
         add_library(mbedcrypto_ext STATIC IMPORTED)
         set_target_properties(mbedcrypto_ext PROPERTIES
-            IMPORTED_LOCATION "${MBEDTLS_LIB_DIR}/mbedcrypto${MBEDTLS_LIB_SUFFIX}")
+            IMPORTED_LOCATION "${MBEDTLS_CRYPTO_LIB}")
         set(MGHTTP_MBEDTLS_TARGETS mbedtls_ext mbedx509_ext mbedcrypto_ext)
         message(STATUS "mbedTLS: in-tree ${MBEDTLS_ROOT} (3.6.7)")
     else()
@@ -860,8 +890,15 @@ if(MGHTTP_BACKEND_LIBUV AND MGHTTP_LIBUV_AVAILABLE)
     install(FILES "${LIBUV_LIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR} OPTIONAL)
 endif()
 if(MGHTTP_USE_MEMESTRING)
-    install(FILES "${MEMESTRING_IMPLIB}"   DESTINATION ${CMAKE_INSTALL_LIBDIR})
-    install(FILES "${MEMESTRING_RUNTIME}"  DESTINATION ${CMAKE_INSTALL_BINDIR})
+    # The import library only exists for an MSVC-style toolchain; on Linux/macOS
+    # MEMESTRING_IMPLIB is empty, and `install(FILES "")` is a hard configure
+    # error ("install FILES given directory "" to install").
+    if(MEMESTRING_IMPLIB)
+        install(FILES "${MEMESTRING_IMPLIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    endif()
+    if(MEMESTRING_RUNTIME)
+        install(FILES "${MEMESTRING_RUNTIME}" DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
 endif()
 
 # Brotli's public headers are part of this library's public interface whenever

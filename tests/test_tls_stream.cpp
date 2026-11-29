@@ -54,6 +54,19 @@ TEST_CASE("tls stream reports TlsNotEnabled when built without TLS", "[tls]") {
 #   include <unistd.h>
 #endif
 
+// The fixtures below spawn a Python server and read its READY line through a
+// pipe. The process-management half is Windows-shaped (taskkill), but this TU
+// still has to COMPILE on POSIX so the Linux CI can build the whole test tree;
+// it is not run there (the portable suite whitelist excludes it).
+#if defined(_WIN32)
+#   define MGHTTP_TEST_POPEN _popen
+#   define MGHTTP_TEST_PCLOSE _pclose
+#else
+#   include <csignal>
+#   define MGHTTP_TEST_POPEN popen
+#   define MGHTTP_TEST_PCLOSE pclose
+#endif
+
 using namespace megohttp;
 
 namespace {
@@ -184,7 +197,7 @@ public:
         // Separator: `extra` starts with a flag and has no leading space.
         cmd += " ";
         cmd += extra;
-        pipe_ = _popen(cmd.c_str(), "r");
+        pipe_ = MGHTTP_TEST_POPEN(cmd.c_str(), "r");
         if (!pipe_) return false;
         char buf[160] = {0};
         if (!std::fgets(buf, sizeof buf, pipe_)) return false;
@@ -199,7 +212,7 @@ public:
 
     ~PythonTlsServer() {
         if (pid_ != 0) {
-            // Kill by PID rather than _pclose(): the accept loop does not exit
+            // Kill by PID rather than MGHTTP_TEST_PCLOSE(): the accept loop does not exit
             // by itself, so _pclose would block until the test binary is killed.
             std::string kill = "taskkill /F /PID ";
             kill += std::to_string(pid_);
@@ -207,7 +220,7 @@ public:
             std::system(kill.c_str());
         }
         if (pipe_) {
-            _pclose(pipe_);
+            MGHTTP_TEST_PCLOSE(pipe_);
             pipe_ = nullptr;
         }
     }
