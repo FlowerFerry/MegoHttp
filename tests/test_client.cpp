@@ -87,6 +87,11 @@ public:
 #if defined(_WIN32)
             ::closesocket(sock_);
 #else
+            // close() alone does NOT wake a thread blocked in accept() on
+            // Linux/macOS: the in-flight syscall keeps the socket alive, so
+            // the join() below hangs forever. shutdown() first makes accept()
+            // return. This is why test_client hung on its first Linux run.
+            ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
             sock_ = INVALID_SOCKET;
@@ -233,6 +238,11 @@ public:
 #if defined(_WIN32)
             ::closesocket(sock_);
 #else
+            // close() alone does NOT wake a thread blocked in accept() on
+            // Linux/macOS: the in-flight syscall keeps the socket alive, so
+            // the join() below hangs forever. shutdown() first makes accept()
+            // return. This is why test_client hung on its first Linux run.
+            ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
             sock_ = INVALID_SOCKET;
@@ -322,6 +332,11 @@ public:
 #if defined(_WIN32)
             ::closesocket(sock_);
 #else
+            // close() alone does NOT wake a thread blocked in accept() on
+            // Linux/macOS: the in-flight syscall keeps the socket alive, so
+            // the join() below hangs forever. shutdown() first makes accept()
+            // return. This is why test_client hung on its first Linux run.
+            ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
             sock_ = INVALID_SOCKET;
@@ -421,6 +436,11 @@ public:
 #if defined(_WIN32)
             ::closesocket(sock_);
 #else
+            // close() alone does NOT wake a thread blocked in accept() on
+            // Linux/macOS: the in-flight syscall keeps the socket alive, so
+            // the join() below hangs forever. shutdown() first makes accept()
+            // return. This is why test_client hung on its first Linux run.
+            ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
             sock_ = INVALID_SOCKET;
@@ -577,6 +597,11 @@ public:
 #if defined(_WIN32)
             ::closesocket(sock_);
 #else
+            // close() alone does NOT wake a thread blocked in accept() on
+            // Linux/macOS: the in-flight syscall keeps the socket alive, so
+            // the join() below hangs forever. shutdown() first makes accept()
+            // return. This is why test_client hung on its first Linux run.
+            ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
             sock_ = INVALID_SOCKET;
@@ -662,6 +687,11 @@ public:
 #if defined(_WIN32)
             ::closesocket(sock_);
 #else
+            // close() alone does NOT wake a thread blocked in accept() on
+            // Linux/macOS: the in-flight syscall keeps the socket alive, so
+            // the join() below hangs forever. shutdown() first makes accept()
+            // return. This is why test_client hung on its first Linux run.
+            ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
             sock_ = INVALID_SOCKET;
@@ -1562,6 +1592,7 @@ TEST_CASE("truncated response reports phase Receive", "[client][phase]") {
 #if defined(_WIN32)
                 ::closesocket(sock_);
 #else
+                ::shutdown(sock_, SHUT_RDWR);
                 ::close(sock_);
 #endif
                 sock_ = INVALID_SOCKET;
