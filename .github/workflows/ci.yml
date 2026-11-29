@@ -550,6 +550,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: FlowerFerry/MemeString
+          # Pinned, not the default branch: upstream's default is `main`, which
+          # predates the `<string.h>` include in src/meme_buffer.c (commit
+          # 3ad4ca5). GCC 14+ makes an implicit `strlen`/`memcpy` declaration an
+          # error, so building `main` fails before our code is even compiled.
+          # This SHA is the develop tip this library is developed against; bump
+          # it deliberately when MemeString advances.
+          ref: ba390b2e2f2c635f77c09633462acbdd69cba404
           path: deps/MemeString
           fetch-depth: 1
 
@@ -1038,6 +1045,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: FlowerFerry/MemeString
+          # Same pin as the linux-full-memestring job: `main` (the upstream
+          # default) lacks the `<string.h>` include that GCC 14+ needs.
+          ref: ba390b2e2f2c635f77c09633462acbdd69cba404
           path: deps/MemeString
           fetch-depth: 1
 
