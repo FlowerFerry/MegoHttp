@@ -36,6 +36,12 @@ option(MGHTTP_USE_UVW "Use uvw (C++ wrapper) on top of libuv" ON)
 option(MGHTTP_BUILD_TESTS "Build tests" ON)
 option(MGHTTP_BUILD_EXAMPLES "Build examples" ON)
 
+# Whether the EXPORTED interface names an imported dependency target that an
+# installed consumer must recreate with find_dependency(). Set below when the
+# system-package branch is taken; the package config substitutes these.
+set(MGHTTP_CONFIG_NEEDS_FMT OFF)
+set(MGHTTP_CONFIG_NEEDS_ZLIB OFF)
+
 # Backend selection validation
 if(MGHTTP_BACKEND_LIBUV AND MGHTTP_BACKEND_ASIO)
     message(FATAL_ERROR "Cannot enable both LIBUV and ASIO backends")
@@ -615,7 +621,17 @@ if(MGHTTP_BACKEND_LIBUV AND MGHTTP_LIBUV_AVAILABLE)
             target_link_libraries(megohttp INTERFACE
                 ws2_32 psapi iphlpapi shell32 userenv ole32 dbghelp synchronization advapi32)
         else()
-            target_link_libraries(megohttp INTERFACE pthread dl rt)
+            # librt does not exist on macOS; only Linux splits it out of libc.
+            target_link_libraries(megohttp INTERFACE pthread dl)
+            if(LINUX)
+                target_link_libraries(megohttp INTERFACE rt)
+            endif()
+            if(APPLE)
+                # libuv's fsevents backend pulls CoreFoundation/CoreServices
+                # symbols; the raw archive link does not add them by itself.
+                target_link_libraries(megohttp INTERFACE
+                    "-framework CoreFoundation" "-framework CoreServices")
+            endif()
         endif()
     endif()
     # Headers for the in-tree build sit next to its source root.
@@ -652,6 +668,8 @@ endif()
 # fmt: header-only usage plus the compiled library the in-tree build produced.
 if(TARGET fmt::fmt)
     target_link_libraries(megohttp INTERFACE fmt::fmt)
+    # Exported as "fmt::fmt": an installed consumer must recreate it.
+    set(MGHTTP_CONFIG_NEEDS_FMT ON)
 else()
     target_include_directories(megohttp INTERFACE
         $<BUILD_INTERFACE:${FMT_ROOT}/include>)
@@ -786,6 +804,10 @@ endfunction()
 if((MGHTTP_ENABLE_GZIP OR MGHTTP_ENABLE_WEBSOCKET_DEFLATE) AND MGHTTP_ZLIB_AVAILABLE)
     if(ZLIB_FOUND AND TARGET ZLIB::ZLIB)
         target_link_libraries(megohttp INTERFACE ZLIB::ZLIB)
+        # Exported as "ZLIB::ZLIB": the installed config has to find_dependency it,
+        # otherwise find_package(MegoHttp) fails at generate time on Linux, where
+        # zlib comes from the system package rather than the in-tree build.
+        set(MGHTTP_CONFIG_NEEDS_ZLIB ON)
     else()
         target_include_directories(megohttp INTERFACE
             $<BUILD_INTERFACE:${ZLIB_ROOT}>

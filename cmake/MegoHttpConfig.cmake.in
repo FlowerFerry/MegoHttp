@@ -16,6 +16,18 @@ if(@MGHTTP_TLS_MBEDTLS@)
     find_dependency(MbedTLS CONFIG)
 endif()
 
+# The exported target links the imported targets below when the build used a
+# SYSTEM package instead of the in-tree static library. Without recreating them
+# here, find_package(MegoHttp) fails at generate time with
+# "The link interface ... contains ZLIB::ZLIB but the target was not found".
+if(@MGHTTP_CONFIG_NEEDS_FMT@)
+    find_dependency(fmt CONFIG)
+endif()
+
+if(@MGHTTP_CONFIG_NEEDS_ZLIB@)
+    find_dependency(ZLIB)
+endif()
+
 # libuv, standalone Asio, fmt and zlib are usually consumed from the source tree,
 # so no installed CMake package exists for them. Their absolute artifact paths are
 # exported verbatim in MegoHttpTargets.cmake, which is why they are NOT looked up

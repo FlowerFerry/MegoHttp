@@ -203,9 +203,10 @@ TEST_CASE("SuspendedOperation resumes the coroutine from the completing thread",
     CHECK(!task.done());
     CHECK(!resumed.load());
 
-    REQUIRE(wait_until([&] { return task.done(); }));
-    // done() can become true while the completer thread is still returning
-    // from resume(); let it exit before the Task (and its frame) is destroyed.
+    // Do NOT poll task.done() here. coroutine_handle::done() is not safe to read
+    // from another thread while the completer is resuming the coroutine (GCC
+    // segfaulted doing exactly that). completer_finished is set after resume()
+    // has returned, so waiting on it both synchronizes and proves completion.
     REQUIRE(wait_until([&] { return completer_finished.load(); }));
     CHECK(task.await_resume() == 123);
     CHECK(resumed.load());

@@ -473,10 +473,18 @@ TEST_CASE("large payload crosses both layers without loss", "[tls][layering][bac
     // total arrives. Partial reads are the normal case here.
     std::string got;
     got.reserve(kSize + 4096);
+    std::string read_error;
+    bool read_eof = false;
     std::atomic<bool> done{false};
     std::function<void()> pump_read = [&] {
         inner->async_read_some([&](Result<string_view> r) {
-            if (!r || r.value().empty()) { done = true; return; }
+            if (!r) {
+                read_error.assign(r.error().message().data(),
+                                  static_cast<size_t>(r.error().message().size()));
+                done = true;
+                return;
+            }
+            if (r.value().empty()) { read_eof = true; done = true; return; }
             got.append(r.value().data(), static_cast<size_t>(r.value().size()));
             if (got.size() >= kSize + 6) { done = true; return; }
             pump_read();
@@ -484,6 +492,13 @@ TEST_CASE("large payload crosses both layers without loss", "[tls][layering][bac
     };
     pump_read();
     REQUIRE(wait_until([&] { return done.load(); }, 30000));
+    if (!read_error.empty() || read_eof || got.size() < kSize) {
+        // The payload checks below only say "find returned npos"; this prints
+        // why the read stopped and how much actually arrived.
+        UNSCOPED_INFO("read stopped: error='" << read_error << "' eof=" << read_eof
+                                              << " got=" << got.size()
+                                              << " expected=" << kSize);
+    }
 
     // The echoed bytes must contain the original payload unmodified.
     const std::string needle(payload.begin(), payload.begin() + 64);
