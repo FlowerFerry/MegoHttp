@@ -27,6 +27,8 @@
 #   include <netinet/in.h>
 #   include <sys/socket.h>
 #   include <unistd.h>
+// POSIX sockets are int file descriptors; the "invalid" sentinel is -1.
+#   define INVALID_SOCKET (-1)
 #endif
 
 using namespace megohttp;
