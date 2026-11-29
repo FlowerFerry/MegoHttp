@@ -35,13 +35,17 @@ TEST_CASE("tls stream reports TlsNotEnabled when built without TLS", "[tls]") {
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #   include <winsock2.h>
@@ -68,111 +72,16 @@ TEST_CASE("tls stream reports TlsNotEnabled when built without TLS", "[tls]") {
 #endif
 
 #include "process_job.hpp"
+#include "tls_test_support.hpp"
 
 using namespace megohttp;
 
 namespace {
 
-bool wait_until(std::function<bool()> pred, int max_ms = 10000) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(max_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (pred()) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    return pred();
-}
-
-std::string fixture_path(const char* name) {
-    std::string p = MEGOHTTP_TLS_FIXTURE_DIR;
-    p += "/";
-    p += name;
-    return p;
-}
-
-// Blocking socket exposed as an AsyncByteStream, driven by helper threads. Test
-// scaffolding only: it gives the TLS pump real network reads and writes (with
-// real partial reads) without pulling the whole transport in.
-class PlainSocketStream : public AsyncByteStream,
-                          public std::enable_shared_from_this<PlainSocketStream> {
-public:
-    ~PlainSocketStream() override { close_now(); }
-
-    bool connect_to(uint16_t port) {
-#if defined(_WIN32)
-        WSADATA wsa{};
-        WSAStartup(MAKEWORD(2, 2), &wsa);
-        sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (sock_ == INVALID_SOCKET) return false;
-#else
-        sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (sock_ < 0) return false;
-#endif
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons(port);
-        ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-        if (::connect(sock_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return false;
-        open_ = true;
-        return true;
-    }
-
-    void start(ReadyCallback cb) override { if (cb) cb(VoidResult{}); }
-
-    void async_read_some(ReadCallback cb) override {
-        auto self = shared_from_this();
-        std::thread([self, cb] {
-            int n = ::recv(self->sock_,
-                           reinterpret_cast<char*>(self->read_stage_),
-                           static_cast<int>(sizeof self->read_stage_), 0);
-            if (n <= 0) {
-                self->open_ = false;
-                cb(Result<string_view>{string_view{}});
-            } else {
-                cb(Result<string_view>{string_view{
-                    reinterpret_cast<const char*>(self->read_stage_),
-                    static_cast<string_view::size_type>(n)}});
-            }
-        }).detach();
-    }
-
-    void async_write(const uint8_t* data, size_t size, WriteCallback cb) override {
-        size_t off = 0;
-        while (off < size) {
-            int n = ::send(sock_, reinterpret_cast<const char*>(data) + off,
-                           static_cast<int>(size - off), 0);
-            if (n <= 0) {
-                cb(Result<size_t>{Error{ErrorCode::ConnectionReset, ErrorPhase::Send,
-                                        string("send failed")}});
-                return;
-            }
-            off += static_cast<size_t>(n);
-        }
-        cb(Result<size_t>{size});
-    }
-
-    void async_close(CloseCallback cb) override { close_now(); if (cb) cb(); }
-    bool is_open() const noexcept override { return open_; }
-
-private:
-    void close_now() {
-        if (!open_) return;
-        open_ = false;
-#if defined(_WIN32)
-        ::closesocket(sock_);
-#else
-        ::close(sock_);
-#endif
-    }
-
-#if defined(_WIN32)
-    SOCKET sock_{INVALID_SOCKET};
-#else
-    int sock_{-1};
-#endif
-    bool open_{false};
-    uint8_t read_stage_[16 * 1024]{};
-};
+// Shared with test_tls_layering / test_tls_trust: see tests/tls_test_support.hpp
+// for the AsyncByteStream fixture and the single-loop-thread delivery contract.
+using tls_test_support::fixture_path;
+using tls_test_support::wait_until;
 
 // Runs tls_test_server.py and reads "READY <pid> <port>" from its stdout.
 //
@@ -258,41 +167,10 @@ void set_client_cert(TlsConfig& c, const char* cert, const char* key) {
     c.key_file = string(key_path.data(), key_path.size());
 }
 
-struct HandshakeOutcome {
-    std::atomic<bool> called{false};
-    std::atomic<bool> ok{false};
-    std::atomic<int> code{0};
-    std::atomic<int> phase{0};
-    std::string protocol;
-    std::string alpn;
-};
-
-std::shared_ptr<TlsStream> handshake(const TlsConfig& cfg, uint16_t port,
-                                     HandshakeOutcome* out) {
-    auto raw = std::make_shared<PlainSocketStream>();
-    if (!raw->connect_to(port)) {
-        out->called = true;
-        out->code = static_cast<int>(ErrorCode::ConnectFailed);
-        out->phase = static_cast<int>(ErrorPhase::TcpConnect);
-        return nullptr;
-    }
-    auto tls = make_tls_stream(raw, cfg);
-    tls->start([out, tls](VoidResult r) {
-        out->called = true;
-        out->ok = static_cast<bool>(r);
-        if (!r) {
-            out->code = static_cast<int>(r.error().code());
-            out->phase = static_cast<int>(r.error().phase());
-        } else {
-            const string_view proto = tls->tls_protocol();
-            const string alpn_s = tls->negotiated_alpn();
-            out->protocol.assign(proto.data(), static_cast<size_t>(proto.size()));
-            out->alpn.assign(alpn_s.data(), static_cast<size_t>(alpn_s.size()));
-        }
-    });
-    wait_until([&] { return out->called.load(); });
-    return tls;
-}
+using tls_test_support::HandshakeOutcome;
+using tls_test_support::PlainSocketStream;
+using tls_test_support::TlsHarness;
+using tls_test_support::handshake;
 
 } // namespace
 
@@ -551,28 +429,32 @@ TEST_CASE("tls stream echoes application data through a real handshake", "[tls]"
     REQUIRE(srv.start("server-cert.pem", "server-key.pem"));
 
     HandshakeOutcome out;
-    auto tls = handshake(make_config("localhost", "ca.pem"), srv.port(), &out);
+    auto h = handshake(make_config("localhost", "ca.pem"), srv.port(), &out);
     REQUIRE(out.ok.load());
-    REQUIRE(tls);
+    REQUIRE(h.tls);
 
     const char* payload = "hello over tls";
     const size_t len = std::strlen(payload);
     std::atomic<bool> wrote{false};
     std::atomic<bool> write_ok{false};
-    tls->async_write(reinterpret_cast<const uint8_t*>(payload), len,
-        [&](Result<size_t> r) {
-            write_ok = static_cast<bool>(r) && r.value() == len;
-            wrote = true;
-        });
+    h.raw->post([&] {
+        h.tls->async_write(reinterpret_cast<const uint8_t*>(payload), len,
+            [&](Result<size_t> r) {
+                write_ok = static_cast<bool>(r) && r.value() == len;
+                wrote = true;
+            });
+    });
     REQUIRE(wait_until([&] { return wrote.load(); }));
     CHECK(write_ok.load());
 
     std::atomic<bool> read_done{false};
     std::string received;
-    tls->async_read_some([&](Result<string_view> r) {
-        if (r && !r.value().empty())
-            received.assign(r.value().data(), static_cast<size_t>(r.value().size()));
-        read_done = true;
+    h.raw->post([&] {
+        h.tls->async_read_some([&](Result<string_view> r) {
+            if (r && !r.value().empty())
+                received.assign(r.value().data(), static_cast<size_t>(r.value().size()));
+            read_done = true;
+        });
     });
     REQUIRE(wait_until([&] { return read_done.load(); }));
     CHECK(received == std::string(payload));
@@ -583,14 +465,14 @@ TEST_CASE("tls exposes the negotiated protocol after the handshake", "[tls]") {
     REQUIRE(srv.start("server-cert.pem", "server-key.pem"));
 
     HandshakeOutcome out;
-    auto tls = handshake(make_config("localhost", "ca.pem"), srv.port(), &out);
+    auto h = handshake(make_config("localhost", "ca.pem"), srv.port(), &out);
     REQUIRE(out.ok.load());
-    REQUIRE(tls);
+    REQUIRE(h.tls);
 
-    CHECK(tls->handshake_complete());
-    CHECK(tls->is_open());
-    CHECK(!tls->tls_protocol().empty());
-    CHECK(tls->certificate_error() == ErrorCode::Success);
+    CHECK(h.tls->handshake_complete());
+    CHECK(h.tls->is_open());
+    CHECK(!h.tls->tls_protocol().empty());
+    CHECK(h.tls->certificate_error() == ErrorCode::Success);
 }
 
 // ---------------------------------------------------------------------------
@@ -662,9 +544,11 @@ TEST_CASE("error phase identifies which TLS layer failed", "[tls]") {
 
     std::atomic<bool> called{false};
     std::atomic<int> phase{0};
-    tls->start([&](VoidResult r) {
-        called = true;
-        if (!r) phase = static_cast<int>(r.error().phase());
+    raw->post([&] {
+        tls->start([&](VoidResult r) {
+            called = true;
+            if (!r) phase = static_cast<int>(r.error().phase());
+        });
     });
     REQUIRE(wait_until([&] { return called.load(); }));
     CHECK(static_cast<ErrorPhase>(phase.load()) == ErrorPhase::ProxyTls);

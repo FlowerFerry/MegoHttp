@@ -903,6 +903,11 @@ inline void TlsStream::Impl::on_underlying_read(Result<string_view> r) {
     }
     const string_view v = r.value();
     if (v.empty()) {
+        // A decided failure is the interesting outcome: a trailing EOF from
+        // the read that was still outstanding must not downgrade it to a
+        // clean close, which would make a later async_read_some() report an
+        // empty view and lose the reason (fail() already notified the close).
+        if (state_ == State::Failed) return;
         if (state_ == State::Handshake) {
             fail(ErrorCode::ConnectionClosed, handshake_phase_,
                  "connection closed during handshake");

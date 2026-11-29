@@ -59,8 +59,13 @@ TEST_CASE("tls layering is unavailable without a TLS backend", "[tls]") {
 #endif
 
 #include "process_job.hpp"
+#include "tls_test_support.hpp"
 
 using namespace megohttp;
+
+// The AsyncByteStream fixture is shared (tests/tls_test_support.hpp): one
+// implementation, one loop-thread delivery contract, three suites.
+using tls_test_support::PlainSocketStream;
 
 namespace {
 
@@ -91,183 +96,6 @@ TlsConfig make_config(const char* hostname, const char* ca) {
     c.alpn_protocols.push_back(string("http/1.1"));
     return c;
 }
-
-// Blocking socket exposed as an AsyncByteStream.
-//
-// transport.hpp fixes the contract: every completion of an AsyncByteStream
-// fires ON THE LOOP THREAD. This fixture therefore owns one loop thread and
-// delivers all callbacks there. Reads block on their own reader thread (the
-// loop must never block) and post the completion; writes and closes run on
-// the loop. Callers marshal their own stream calls onto the loop through
-// post(); the previous fixture fired read callbacks on detached threads,
-// which let a read and a write enter the same TLS engine at once and corrupt
-// the record stream (mbedTLS: -0x7180 INVALID_MAC / SIGSEGV).
-//
-// Socket state lives in a shared Core so a queued completion never keeps the
-// stream object itself alive: otherwise the last reference could be dropped on
-// the loop thread, where ~PlainSocketStream would join its own thread and throw
-// std::system_error from the destructor.
-class PlainSocketStream : public AsyncByteStream,
-                          public std::enable_shared_from_this<PlainSocketStream> {
-    struct Core {
-#if defined(_WIN32)
-        SOCKET sock{INVALID_SOCKET};
-#else
-        int sock{-1};
-#endif
-        std::atomic<bool> open{false};
-        ~Core() {
-            if (!open.exchange(false)) return;
-#if defined(_WIN32)
-            ::closesocket(sock);
-#else
-            ::close(sock);
-#endif
-        }
-        void close() {
-            if (!open.exchange(false)) return;
-#if defined(_WIN32)
-            ::closesocket(sock);
-#else
-            ::close(sock);
-#endif
-        }
-    };
-
-public:
-    PlainSocketStream() : core_(std::make_shared<Core>()) {}
-
-    ~PlainSocketStream() override {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        core_->close();
-        // Never join from the loop thread itself: that throws std::system_error.
-        if (worker_.joinable()) {
-            if (worker_.get_id() == std::this_thread::get_id()) worker_.detach();
-            else worker_.join();
-        }
-    }
-
-    bool connect_to(uint16_t port) {
-#if defined(_WIN32)
-        WSADATA wsa{};
-        WSAStartup(MAKEWORD(2, 2), &wsa);
-        core_->sock = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (core_->sock == INVALID_SOCKET) return false;
-#else
-        core_->sock = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (core_->sock < 0) return false;
-#endif
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons(port);
-        ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-        if (::connect(core_->sock, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0)
-            return false;
-        // Bound every blocking call so a stalled peer fails instead of hanging.
-#if defined(_WIN32)
-        DWORD timeout_ms = 10000;
-        ::setsockopt(core_->sock, SOL_SOCKET, SO_RCVTIMEO,
-                     reinterpret_cast<const char*>(&timeout_ms), sizeof timeout_ms);
-        ::setsockopt(core_->sock, SOL_SOCKET, SO_SNDTIMEO,
-                     reinterpret_cast<const char*>(&timeout_ms), sizeof timeout_ms);
-#else
-        timeval tv{};
-        tv.tv_sec = 10;
-        ::setsockopt(core_->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        ::setsockopt(core_->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-#endif
-        core_->open = true;
-        worker_ = std::thread([this] { run(); });
-        return true;
-    }
-
-    void start(ReadyCallback cb) override { if (cb) cb(VoidResult{}); }
-
-    void async_read_some(ReadCallback cb) override {
-        auto core = core_;
-        auto self = shared_from_this();
-        std::thread([core, self, cb] {
-            std::vector<uint8_t> buf(16 * 1024);
-            int n = ::recv(core->sock, reinterpret_cast<char*>(buf.data()),
-                           static_cast<int>(buf.size()), 0);
-            self->post([core, cb, buf = std::move(buf), n] {
-                if (n <= 0) {
-                    core->open = false;
-                    cb(Result<string_view>{string_view{}});
-                    return;
-                }
-                cb(Result<string_view>{string_view{
-                    reinterpret_cast<const char*>(buf.data()),
-                    static_cast<string_view::size_type>(n)}});
-            });
-        }).detach();
-    }
-
-    void async_write(const uint8_t* data, size_t size, WriteCallback cb) override {
-        // The caller's buffer may change once this returns; copy first.
-        std::vector<uint8_t> copy(data, data + size);
-        post([core = core_, copy = std::move(copy), cb] {
-            size_t off = 0;
-            while (off < copy.size()) {
-                int n = ::send(core->sock, reinterpret_cast<const char*>(copy.data()) + off,
-                               static_cast<int>(copy.size() - off), 0);
-                if (n <= 0) {
-                    cb(Result<size_t>{Error{ErrorCode::ConnectionReset, ErrorPhase::Send,
-                                            string("send failed")}});
-                    return;
-                }
-                off += static_cast<size_t>(n);
-            }
-            cb(Result<size_t>{copy.size()});
-        });
-    }
-
-    void async_close(CloseCallback cb) override {
-        post([core = core_, cb] {
-            core->close();
-            if (cb) cb();
-        });
-    }
-
-    bool is_open() const noexcept override { return core_->open.load(); }
-
-    // Runs `fn` on the fixture's loop thread. Tests use it to issue TlsStream
-    // calls from the same thread that receives the completions.
-    void post(std::function<void()> fn) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_) return;
-            tasks_.push_back(std::move(fn));
-        }
-        cv_.notify_one();
-    }
-
-private:
-    void run() {
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
-                if (stop_ && tasks_.empty()) return;
-                fn = std::move(tasks_.front());
-                tasks_.pop_front();
-            }
-            fn();
-        }
-    }
-
-    std::shared_ptr<Core> core_;
-    std::thread worker_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::deque<std::function<void()>> tasks_;
-    bool stop_{false};
-};
 
 // Mirrors TlsStream's async surface but issues every call on the fixture loop,
 // so the caller never races the completion thread. Reads of finished state
