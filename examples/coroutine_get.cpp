@@ -66,9 +66,16 @@ int main(int argc, char** argv) {
     if (!task.done()) {
         task.cancel();
         std::printf("timed out waiting for the request\n");
+        client.shutdown();   // join the producer before the Task is destroyed
         return 2;
     }
 
     const int status = task.await_resume();
+
+    // done() can turn true while the executor thread is still returning from
+    // resume(), and destroying the Task at that moment is a data race on the
+    // frame (SIGSEGV under GCC). shutdown() joins the internal loop thread, so
+    // it must run BEFORE main() returns and destroys the Task.
+    client.shutdown();
     return (status == 200) ? 0 : 1;
 }

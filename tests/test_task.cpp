@@ -165,12 +165,18 @@ struct DelayedCompleter {
     // Thread the completion was actually invoked from, so the test can assert
     // the coroutine resumes THERE and not on the awaiting thread.
     std::atomic<std::thread::id>* ran_on{nullptr};
+    // Set after finish() has RETURNED, i.e. after resume() unwound back into
+    // this thread. Destroying the coroutine frame while the resuming thread is
+    // still inside resume() is a data race on the frame (it segfaulted under
+    // GCC), so the test waits for this before the Task goes out of scope.
+    std::atomic<bool>* finished{nullptr};
 
     void operator()(std::function<void(int)> finish) const {
         std::thread([this, finish] {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             if (ran_on) ran_on->store(std::this_thread::get_id());
             finish(123);
+            if (finished) finished->store(true);
         }).detach();
     }
 };
@@ -178,6 +184,7 @@ struct DelayedCompleter {
 TEST_CASE("SuspendedOperation resumes the coroutine from the completing thread",
           "[coroutine][suspend]") {
     std::atomic<bool> resumed{false};
+    std::atomic<bool> completer_finished{false};
     std::atomic<std::thread::id> completer_thread{};
     std::thread::id resume_thread{};
 
@@ -185,7 +192,7 @@ TEST_CASE("SuspendedOperation resumes the coroutine from the completing thread",
 
     auto task = [&]() -> megohttp::Task<int> {
         megohttp::SuspendedOperation<int> op;
-        op.start = DelayedCompleter{&completer_thread};
+        op.start = DelayedCompleter{&completer_thread, &completer_finished};
         const int v = co_await op;
         resume_thread = std::this_thread::get_id();
         resumed.store(true);
@@ -197,6 +204,9 @@ TEST_CASE("SuspendedOperation resumes the coroutine from the completing thread",
     CHECK(!resumed.load());
 
     REQUIRE(wait_until([&] { return task.done(); }));
+    // done() can become true while the completer thread is still returning
+    // from resume(); let it exit before the Task (and its frame) is destroyed.
+    REQUIRE(wait_until([&] { return completer_finished.load(); }));
     CHECK(task.await_resume() == 123);
     CHECK(resumed.load());
 

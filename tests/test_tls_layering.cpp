@@ -451,11 +451,22 @@ TEST_CASE("large payload crosses both layers without loss", "[tls][layering][bac
 
     std::atomic<bool> wrote{false};
     std::atomic<bool> write_ok{false};
+    std::string write_error;
     inner->async_write(payload.data(), payload.size(), [&](Result<size_t> r) {
+        if (!r) {
+            write_error.assign(r.error().message().data(),
+                               static_cast<size_t>(r.error().message().size()));
+        }
         write_ok = static_cast<bool>(r) && r.value() == payload.size();
         wrote = true;
     });
     REQUIRE(wait_until([&] { return wrote.load(); }));
+    if (!write_ok.load()) {
+        // Keeps the CI failure diagnosable: without this, a red run only says
+        // "false" and the actual TLS error is lost.
+        UNSCOPED_INFO("tls write failed: " << write_error
+                                           << " (bytes=" << payload.size() << ")");
+    }
     CHECK(write_ok.load());
 
     // The server prefixes each chunk with "inner:", so read until the expected

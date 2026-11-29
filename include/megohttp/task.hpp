@@ -18,6 +18,14 @@
 // Thread safety: a Task object must not be awaited or destroyed concurrently
 // from two threads. The coroutine's producer (the completion callback) runs on
 // the Client's executor.
+//
+// Consequence for the polling pattern: done() can become true while the thread
+// that resumed the coroutine is still returning from resume(). Destroying the
+// Task at that moment is a data race on the frame (observed as SIGSEGV under
+// GCC, tolerated by MSVC). If a caller polls done() from another thread, it
+// must synchronize with the producer before the Task goes out of scope —
+// e.g. join the completing thread, or destroy the Client/executor first.
+// co_await from an outer coroutine needs no such synchronization.
 
 #include <megohttp/config.hpp>
 

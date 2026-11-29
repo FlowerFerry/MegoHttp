@@ -64,7 +64,11 @@ public:
         cmd += "/dot_test_server.py\" --cert \"" + fixture("server-cert.pem") +
                "\" --key \"" + fixture("server-key.pem") + "\"";
         // Lets the server exit if this test binary is force-killed.
+#if defined(_WIN32)
         cmd += " --parent-pid " + std::to_string(GetCurrentProcessId());
+#else
+        cmd += " --parent-pid " + std::to_string(static_cast<long>(::getpid()));
+#endif
         if (extra) { cmd += " "; cmd += extra; }
         return spawn(cmd);
     }
