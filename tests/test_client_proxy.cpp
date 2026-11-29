@@ -27,6 +27,7 @@
 #  include <ws2tcpip.h>
 #else
 #  include <arpa/inet.h>
+#  include <csignal>
 #  include <netinet/in.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
@@ -618,7 +619,11 @@ public:
         cmd += MEGOHTTP_TESTS_DIR;
         cmd += "/https_test_server.py\" \"" + fixture(cert) + "\" \"" + fixture(key) + "\"";
         // Lets the server exit if this test binary is force-killed.
+#if defined(_WIN32)
         cmd += " --parent-pid " + std::to_string(GetCurrentProcessId());
+#else
+        cmd += " --parent-pid " + std::to_string(static_cast<long>(::getpid()));
+#endif
         if (extra_args) { cmd += " "; cmd += extra_args; }
         return spawn_and_read_banner(cmd);
     }
@@ -636,11 +641,17 @@ public:
             pid_ = 0;
         }
         job_.close();
+#else
+        if (pid_ > 0) {
+            ::kill(pid_, SIGKILL);
+            pid_ = 0;
+        }
 #endif
     }
 
 private:
     bool spawn_and_read_banner(const std::string& cmd) {
+#if defined(_WIN32)
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof sa;
         sa.bInheritHandle = TRUE;
@@ -674,6 +685,19 @@ private:
             banner.append(buf, got);
         }
         CloseHandle(read_h);
+#else
+        // POSIX: popen for the banner. Do NOT pclose() here -- the server's
+        // accept loop never exits, so pclose would block until the test binary
+        // dies. stop() kills pid_ instead.
+        FILE* pipe = popen(cmd.c_str(), "r");
+        if (!pipe) return false;
+        std::string banner;
+        char buf[256];
+        while (std::fgets(buf, sizeof buf, pipe)) {
+            banner += buf;
+            if (banner.find('\n') != std::string::npos) break;
+        }
+#endif
 
         std::istringstream is(banner);
         std::string tag;

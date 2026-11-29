@@ -123,13 +123,19 @@ endif()
 
 # Interop against Python websockets: the only test that can catch a shared
 # misreading of RFC 7692. SKIPs (not fails) when Python is unavailable.
-if(MGHTTP_ENABLE_WEBSOCKET AND MGHTTP_ENABLE_WEBSOCKET_DEFLATE)
+#
+# WIN32-only: the fixture hands the port back through a temp FILE (a pipe
+# deadlocks because the child inherits the write end) and kills the server with
+# a Job Object + TerminateProcess. That machinery has no POSIX implementation,
+# and the suite is not in any Linux run set, so it is not compiled there.
+if(MGHTTP_ENABLE_WEBSOCKET AND MGHTTP_ENABLE_WEBSOCKET_DEFLATE AND WIN32)
     list(APPEND MGHTTP_TEST_SOURCES test_websocket_interop.cpp)
 endif()
 
 # WSS through a proxy CONNECT tunnel (S6.4-08). Needs the python proxy and the
-# websockets package, so it SKIPs when they are absent.
-if(MGHTTP_ENABLE_WEBSOCKET)
+# websockets package, so it SKIPs when they are absent. Same WIN32-only fixture
+# constraint as the interop test above.
+if(MGHTTP_ENABLE_WEBSOCKET AND WIN32)
     list(APPEND MGHTTP_TEST_SOURCES test_websocket_proxy.cpp)
 endif()
 
