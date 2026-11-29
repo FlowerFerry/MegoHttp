@@ -131,7 +131,9 @@ enabled combination is readable without opening the file.
   TLS_NONE; Windows MSVC x64 on libuv + mbedTLS with every optional feature on
   (the Windows runner is the only place the process-spawning fixtures can run);
   Linux GCC/Clang x64/x86 on Asio + TLS_NONE (eight portable suites through a
-  `ctest` filter); five Clang ASan+UBSan jobs, one per suite group
+  `ctest` filter); a Linux Asio + OpenSSL job running the TLS, mTLS, layered-TLS
+  and proxy suites; a native `ubuntu-24.04-arm` job running the portable core on
+  a real arm64 CPU; five Clang ASan+UBSan jobs, one per suite group
   (core / http / dns+content / multipart / client), each bounded by
   `ctest --timeout` so a hanging binary fails in minutes instead of holding a
   job for hours.

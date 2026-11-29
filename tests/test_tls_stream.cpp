@@ -55,7 +55,7 @@ TEST_CASE("tls stream reports TlsNotEnabled when built without TLS", "[tls]") {
 #endif
 
 // The fixtures below spawn a Python server and read its READY line through a
-// pipe. The process-management half is Windows-shaped (taskkill), but this TU
+// pipe. The process-management half is Windows-shaped (kill by pid), but this TU
 // still has to COMPILE on POSIX so the Linux CI can build the whole test tree;
 // it is not run there (the portable suite whitelist excludes it).
 #if defined(_WIN32)
@@ -66,6 +66,8 @@ TEST_CASE("tls stream reports TlsNotEnabled when built without TLS", "[tls]") {
 #   define MGHTTP_TEST_POPEN popen
 #   define MGHTTP_TEST_PCLOSE pclose
 #endif
+
+#include "process_job.hpp"
 
 using namespace megohttp;
 
@@ -182,7 +184,7 @@ public:
     bool start(const char* cert, const char* key, const char* extra = "") {
         const std::string certp = fixture_path(cert);
         const std::string keyp = fixture_path(key);
-        std::string cmd = "python \"";
+        std::string cmd = MEGHTTP_PYTHON " \"";
         cmd += MEGOHTTP_TESTS_DIR;
         cmd += "/tls_test_server.py\" \"" + certp + "\" \"" + keyp + "\" ";
         // Lets tls_test_server.py exit if this test binary is force-killed:
@@ -214,10 +216,10 @@ public:
         if (pid_ != 0) {
             // Kill by PID rather than MGHTTP_TEST_PCLOSE(): the accept loop does not exit
             // by itself, so _pclose would block until the test binary is killed.
-            std::string kill = "taskkill /F /PID ";
-            kill += std::to_string(pid_);
-            kill += " >NUL 2>&1";
-            std::system(kill.c_str());
+            // SIGKILL on POSIX, TerminateProcess on Windows: pclose()
+            // alone waits for a server whose accept loop never exits.
+            mghttp_test::terminate_child(pid_);
+            pid_ = 0;
         }
         if (pipe_) {
             MGHTTP_TEST_PCLOSE(pipe_);

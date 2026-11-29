@@ -294,7 +294,7 @@ jobs:
       - name: Run core tests
         run: |
           ctest --test-dir build --output-on-failure --timeout 240 \
-            -R '^(test_core|test_http|test_dns_wire|test_content_type|test_content_range|test_multipart|test_multipart_response)$'
+            -R '^(test_core|test_http|test_client|test_dns_wire|test_content_type|test_content_range|test_multipart|test_multipart_response)$'
 
   # ---------------------------------------------------------------------------
   # Full-feature native builds (compile coverage for every platform branch).
@@ -913,6 +913,161 @@ jobs:
             echo "::endgroup::"
           fi
           exit "$rc"
+  # -------------------------------------------------------------------------
+  # Runtime coverage beyond TLS_NONE. The TLS/proxy suites drive real Python
+  # servers; their fixtures were Windows-shaped until the process helpers got
+  # a POSIX path (kill by pid from the READY banner, shutdown() before close
+  # on listening sockets). This job is the first Linux run of those suites.
+  # -------------------------------------------------------------------------
+  linux-tls-runtime:
+    name: Linux GCC x64 | asio + openssl + std | sse+ws on | build + TLS/proxy suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Build pinned fmt
+        run: |
+          cmake -S deps/fmt-12.1.0 -B fmt-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="${PWD}/fmt-install"
+          cmake --build fmt-build --target install -j 2
+
+      - name: Install toolchain and OpenSSL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev python3 zlib1g-dev libbrotli-dev
+
+      - name: Install Python crypto helper and generate the TLS fixtures
+        run: |
+          python3 -m pip install --quiet cryptography
+          python3 tests/gen_tls_fixtures.py tests/tls_fixtures
+
+      - name: Configure MegoHttp (Asio + OpenSSL)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PWD}/fmt-install" \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+
+      - name: Build the TLS and proxy suites
+        run: |
+          cmake --build build --target \
+            test_tls_stream test_client_tls test_tls_layering \
+            test_client_proxy test_tls_trust -j 2
+
+      - name: Run them (line-buffered, per-binary bound)
+        run: |
+          status=0
+          for exe in test_tls_stream test_client_tls test_tls_layering \
+                     test_client_proxy test_tls_trust; do
+            echo "=== $exe"
+            stdbuf -oL -eL timeout -s TERM 240 \
+              "./build/tests/$exe" -s --order lex --colour-mode none || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::error::$exe exited with $status (124 = timeout)"
+              exit "$status"
+            fi
+          done
+
+  # -------------------------------------------------------------------------
+  # Native arm64 runtime. GitHub's public arm64 runner (ubuntu-24.04-arm) lets
+  # the portable core run on a real ARM CPU instead of only cross-compiling it.
+  # -------------------------------------------------------------------------
+  linux-arm64:
+    name: Linux arm64 | asio + tls-none + std | features off | build + 8-suite test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Build pinned fmt
+        run: |
+          cmake -S deps/fmt-12.1.0 -B fmt-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="${PWD}/fmt-install"
+          cmake --build fmt-build --target install -j 2
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++
+
+      - name: Configure MegoHttp
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PWD}/fmt-install" \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_TLS_NONE=ON \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_ENABLE_COROUTINES=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build --target \
+            test_core test_http test_client test_dns_wire test_content_type \
+            test_content_range test_multipart test_multipart_response -j 2
+
+      - name: Run the portable suites
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 240 \
+            -R '^(test_core|test_http|test_client|test_dns_wire|test_content_type|test_content_range|test_multipart|test_multipart_response)$'
 
   linux-uvw:
     name: Linux GCC x64 | libuv + openssl + std | uvw on | build only

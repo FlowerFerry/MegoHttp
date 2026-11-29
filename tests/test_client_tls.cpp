@@ -73,7 +73,7 @@ std::string fixture_path(const char* name) {
 class HttpsServer {
 public:
     bool start(const char* cert, const char* key, const char* extra = "") {
-        std::string cmd = "python \"";
+        std::string cmd = MEGHTTP_PYTHON " \"";
         cmd += MEGOHTTP_TESTS_DIR;
         cmd += "/https_test_server.py\" \"" + fixture_path(cert) + "\" \"" +
                fixture_path(key) + "\" ";
@@ -115,6 +115,12 @@ public:
         }
         job_.close();
 #endif
+        // POSIX has no job object: kill the child by the pid from the READY
+        // banner, otherwise pclose() waits for a server that never exits.
+        if (pid_ != 0) {
+            mghttp_test::terminate_child(pid_);
+            pid_ = 0;
+        }
         if (pipe_) {
             MGHTTP_TEST_PCLOSE(pipe_);
             pipe_ = nullptr;

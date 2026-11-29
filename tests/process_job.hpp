@@ -9,6 +9,15 @@
 // process: when the last job handle closes (normal stop, crash, or runner
 // timeout), Windows terminates every process in the job.
 
+// Interpreter name for the Python fixtures. Windows installs `python`; the
+// Linux/macOS images only guarantee `python3`. Defined for every platform, so
+// keep it above the _WIN32 split below.
+#if defined(_WIN32)
+#   define MEGHTTP_PYTHON "python"
+#else
+#   define MEGHTTP_PYTHON "python3"
+#endif
+
 #if defined(_WIN32)
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -127,9 +136,10 @@ namespace mghttp_test {
     // The fixtures start the Python interpreter directly, so there is no
     // grandchild that /T would have reached. Where a Job Object exists,
     // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE already kills the whole tree.
-    inline void terminate_child(DWORD pid) {
+    inline void terminate_child(unsigned long pid) {
         if (pid == 0) return;
-        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE,
+                                     static_cast<DWORD>(pid));
         if (!process) return;   // already gone, or not ours to kill
         TerminateProcess(process, 0);
         WaitForSingleObject(process, 5000);
@@ -140,9 +150,17 @@ namespace mghttp_test {
 
 #else
 
+#include <signal.h>
+#include <sys/types.h>
+#include <unistd.h>
+
 #include <string>
 
 namespace mghttp_test {
+
+    // POSIX has no job object. Fixtures kill the child by the pid printed in
+    // the READY banner before reaping it, and the server itself watches
+    // --parent-pid so a force-killed test binary cannot orphan it.
     class ProcessJob {
     public:
         bool valid() const noexcept { return false; }
@@ -151,6 +169,12 @@ namespace mghttp_test {
         void terminate() noexcept {}
         void close() noexcept {}
     };
+
+    inline void terminate_child(unsigned long pid) {
+        if (pid == 0) return;
+        ::kill(static_cast<pid_t>(pid), SIGKILL);
+    }
+
 } // namespace mghttp_test
 
 #endif // _WIN32

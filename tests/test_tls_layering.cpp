@@ -58,6 +58,8 @@ TEST_CASE("tls layering is unavailable without a TLS backend", "[tls]") {
 #   define MGHTTP_TEST_PCLOSE pclose
 #endif
 
+#include "process_job.hpp"
+
 using namespace megohttp;
 
 namespace {
@@ -329,7 +331,7 @@ class PyServer {
 public:
     bool start(const char* script, const char* cert, const char* key,
                const char* extra = "") {
-        std::string cmd = "python \"";
+        std::string cmd = MEGHTTP_PYTHON " \"";
         cmd += MEGOHTTP_TESTS_DIR;
         cmd += "/";
         cmd += script;
@@ -361,9 +363,8 @@ public:
 
     ~PyServer() {
         if (pid_ != 0) {
-            std::string kill = "taskkill /F /PID " + std::to_string(pid_);
-            kill += " >NUL 2>&1";
-            std::system(kill.c_str());
+            mghttp_test::terminate_child(pid_);   // SIGKILL / TerminateProcess
+            pid_ = 0;
         }
         if (pipe_) { MGHTTP_TEST_PCLOSE(pipe_); pipe_ = nullptr; }
     }

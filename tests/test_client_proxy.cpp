@@ -156,7 +156,7 @@ public:
 #if defined(_WIN32)
         _putenv_s("MEGOHTTP_PROXY_RECORDING", recording_.c_str());
 #endif
-        std::string cmd = "python \"" + std::string(MEGOHTTP_TESTS_DIR) +
+        std::string cmd = MEGHTTP_PYTHON " \"" + std::string(MEGOHTTP_TESTS_DIR) +
                           "/proxy_test_server.py\" --mode " + mode + " " + extra;
 #if defined(_WIN32)
         // Keep the fixture tied to this test process even if it is force-killed.
@@ -195,6 +195,15 @@ public:
             pid_ = 0;
         }
         job_.close();
+#else
+        if (pid_ > 0) {
+            mghttp_test::terminate_child(static_cast<unsigned long>(pid_));
+            pid_ = 0;
+        }
+        if (pipe_) {
+            pclose(pipe_);      // reaps the killed child
+            pipe_ = nullptr;
+        }
 #endif
         if (!recording_.empty()) std::remove(recording_.c_str());
     }
@@ -255,11 +264,17 @@ private:
         CloseHandle(read_h);
         return parse_banner(banner);
 #else
-        FILE* f = popen(cmd.c_str(), "r");
-        if (!f) return false;
+        // POSIX: keep the pipe (and the child) alive; stop() kills the pid and
+        // then pclose() reaps it. pclose() here would wait for a server that
+        // never exits.
+        pipe_ = popen(cmd.c_str(), "r");
+        if (!pipe_) return false;
         char line[256] = {0};
-        if (!fgets(line, sizeof line, f)) { pclose(f); return false; }
-        pclose(f);
+        if (!fgets(line, sizeof line, pipe_)) {
+            pclose(pipe_);
+            pipe_ = nullptr;
+            return false;
+        }
         return parse_banner(line);
 #endif
     }
@@ -283,6 +298,9 @@ private:
     std::string recording_;
     mghttp_test::ProcessJob job_;
     bool job_assigned_{false};
+#if !defined(_WIN32)
+    FILE* pipe_{nullptr};
+#endif
 };
 
 // recording() returns the first non-empty snapshot, which can predate the entry
@@ -615,7 +633,7 @@ std::string fixture(const char* name) {
 class HttpsOriginServer {
 public:
     bool start(const char* cert, const char* key, const char* extra_args = nullptr) {
-        std::string cmd = "python \"";
+        std::string cmd = MEGHTTP_PYTHON " \"";
         cmd += MEGOHTTP_TESTS_DIR;
         cmd += "/https_test_server.py\" \"" + fixture(cert) + "\" \"" + fixture(key) + "\"";
         // Lets the server exit if this test binary is force-killed.
@@ -643,8 +661,12 @@ public:
         job_.close();
 #else
         if (pid_ > 0) {
-            ::kill(pid_, SIGKILL);
+            mghttp_test::terminate_child(static_cast<unsigned long>(pid_));
             pid_ = 0;
+        }
+        if (pipe_) {
+            pclose(pipe_);      // reaps the killed child
+            pipe_ = nullptr;
         }
 #endif
     }
@@ -686,14 +708,14 @@ private:
         }
         CloseHandle(read_h);
 #else
-        // POSIX: popen for the banner. Do NOT pclose() here -- the server's
-        // accept loop never exits, so pclose would block until the test binary
-        // dies. stop() kills pid_ instead.
-        FILE* pipe = popen(cmd.c_str(), "r");
-        if (!pipe) return false;
+        // POSIX: popen for the banner. Keep the FILE* -- pclose() HERE would
+        // wait for a server whose accept loop never exits. stop() kills pid_
+        // and then pclose()s it to reap the child.
+        pipe_ = popen(cmd.c_str(), "r");
+        if (!pipe_) return false;
         std::string banner;
         char buf[256];
-        while (std::fgets(buf, sizeof buf, pipe)) {
+        while (std::fgets(buf, sizeof buf, pipe_)) {
             banner += buf;
             if (banner.find('\n') != std::string::npos) break;
         }
@@ -711,6 +733,9 @@ private:
     int pid_{0};
     mghttp_test::ProcessJob job_;
     bool job_assigned_{false};
+#if !defined(_WIN32)
+    FILE* pipe_{nullptr};
+#endif
 };
 
 // The fixture certificate covers "localhost", so the URL names localhost even

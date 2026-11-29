@@ -194,6 +194,12 @@ public:
         }
         job_.close();
 #endif
+        // POSIX: kill the child by the pid from the READY banner before
+        // pclose(), which would otherwise wait for a server that never exits.
+        if (pid_ != 0) {
+            mghttp_test::terminate_child(pid_);
+            pid_ = 0;
+        }
         if (pipe_) {
             _pclose(pipe_);
             pipe_ = nullptr;
