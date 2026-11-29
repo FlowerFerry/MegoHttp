@@ -1138,19 +1138,14 @@ jobs:
         include:
           - group: core
             targets: test_core
-            regex: '^(test_core)$'
           - group: http
             targets: test_http
-            regex: '^(test_http)$'
           - group: dns-content
             targets: test_dns_wire test_content_type test_content_range
-            regex: '^(test_dns_wire|test_content_type|test_content_range)$'
           - group: multipart
             targets: test_multipart test_multipart_response
-            regex: '^(test_multipart|test_multipart_response)$'
           - group: client
             targets: test_client
-            regex: '^(test_client)$'
     steps:
       - uses: actions/checkout@v4
 
@@ -1217,8 +1212,21 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
         run: |
-          ctest --test-dir build --output-on-failure --timeout 240 \
-            -R '${{ matrix.regex }}'
+          # Run each binary directly, line-buffered and bounded by `timeout`.
+          # ctest buffers the child's stdout, so its 240 s kill produced an
+          # empty log and no clue which case hung. Catch2 with `-s` prints a
+          # case header BEFORE running the case, so the last header in the log
+          # is the hanging case; `--order lex` makes that reproducible.
+          status=0
+          for exe in ${{ matrix.targets }}; do
+            echo "=== $exe"
+            stdbuf -oL -eL timeout -s TERM 150 \
+              "./build/tests/$exe" -s --order lex --colour-mode none || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::error::$exe exited with $status (124 = timeout)"
+              exit "$status"
+            fi
+          done
 
   linux-examples:
     name: Linux GCC x64 | libuv + openssl + std | examples on | build + run offline examples

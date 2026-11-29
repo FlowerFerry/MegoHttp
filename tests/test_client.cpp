@@ -2114,10 +2114,15 @@ TEST_CASE("client runs on a caller-owned io_context", "[client][external][asio]"
     ex->post([&] { after.fetch_add(1); });
     CHECK(wait_until([&] { return after.load() == 1; }));   // context still live
 
-    // Releasing the guard is what lets the caller's run() return.
+    // Releasing the guard is what lets the caller's run() return. Never let a
+    // missed window turn into an unbounded join: a failing CHECK used to fall
+    // through to driver.join() and block the whole suite (the ASan job sat for
+    // hours on exactly this shape). Force the stop, join, then assert.
     ex->shutdown();
-    CHECK(wait_until([&] { return ioc.stopped(); }, 2000));
+    const bool stopped = wait_until([&] { return ioc.stopped(); }, 5000);
+    if (!stopped) ioc.stop();
     driver.join();
+    CHECK(stopped);
 
     srv.stop();
 }
@@ -2167,8 +2172,12 @@ TEST_CASE("a sync request from an external io_context handler is rejected",
 
     client.shutdown();
     ex->shutdown();
-    CHECK(wait_until([&] { return ioc.stopped(); }, 2000));
+    // Same bound as the caller-owned case above: force a stop so a missed
+    // window cannot leave the driver thread blocked in run() forever.
+    const bool stopped = wait_until([&] { return ioc.stopped(); }, 5000);
+    if (!stopped) ioc.stop();
     driver.join();
+    CHECK(stopped);
     srv.stop();
 }
 #endif // MGHTTP_BACKEND_ASIO
