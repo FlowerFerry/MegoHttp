@@ -12,7 +12,7 @@ using namespace megohttp;
 
 namespace {
 
-    Duration ms(int n) { return std::chrono::milliseconds(n); }
+    megohttp::Duration ms(int n) { return std::chrono::milliseconds(n); }
 
     Error err(ErrorCode c) { return Error{c, ErrorPhase::None, string{}}; }
 
@@ -76,10 +76,10 @@ TEST_CASE("reconnect jitter is capped by max_delay", "[reconnect]") {
 TEST_CASE("reconnect budget exhaustion counts attempts", "[reconnect]") {
     ReconnectBackoff p;
     p.max_attempts = 3;
-    CHECK(!reconnect_detail::budget_exhausted(p, 0, Duration::zero()));
-    CHECK(!reconnect_detail::budget_exhausted(p, 2, Duration::zero()));
-    CHECK(reconnect_detail::budget_exhausted(p, 3, Duration::zero()));
-    CHECK(reconnect_detail::budget_exhausted(p, 4, Duration::zero()));
+    CHECK(!reconnect_detail::budget_exhausted(p, 0, megohttp::Duration::zero()));
+    CHECK(!reconnect_detail::budget_exhausted(p, 2, megohttp::Duration::zero()));
+    CHECK(reconnect_detail::budget_exhausted(p, 3, megohttp::Duration::zero()));
+    CHECK(reconnect_detail::budget_exhausted(p, 4, megohttp::Duration::zero()));
 }
 
 TEST_CASE("reconnect budget exhaustion counts time", "[reconnect]") {

@@ -63,7 +63,7 @@ PoolKey key_for(const char* host, uint16_t port) {
 class NullExecutor : public Executor {
 public:
     void post(std::function<void()>) override {}
-    std::shared_ptr<Timer> schedule_after(Duration, std::function<void()>) override { return {}; }
+    std::shared_ptr<Timer> schedule_after(megohttp::Duration, std::function<void()>) override { return {}; }
     bool is_in_loop_thread() const noexcept override { return true; }
     TimePoint now() const noexcept override { return TimePoint::clock::now(); }
 };

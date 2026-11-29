@@ -422,7 +422,7 @@ TEST_CASE("race closes loser", "[asio]") {
     ConnectOptions opts;
     opts.connect_timeout = std::chrono::seconds(10);
     // 0 => every attempt is posted on the next loop turn, so both really connect.
-    opts.attempt_delay = Duration::zero();
+    opts.attempt_delay = megohttp::Duration::zero();
 
     std::atomic<int> cb_count{0};
     std::atomic<bool> got_stream{false};

@@ -651,7 +651,7 @@ TEST_CASE("a paused sink freezes the receive idle timeout",
 
     ClientOptions o;
     o.recv_timeout = std::chrono::milliseconds(120);
-    o.total_timeout = Duration::zero();
+    o.total_timeout = megohttp::Duration::zero();
     Client c(o);
     Request req(Method::Get, to_owning(url_for(srv.port())));
 
@@ -697,8 +697,8 @@ TEST_CASE("send_timeout is an idle timeout across paced body chunks",
 
     ClientOptions o;
     o.send_timeout = std::chrono::milliseconds(220);
-    o.recv_timeout = Duration::zero();
-    o.total_timeout = Duration::zero();
+    o.recv_timeout = megohttp::Duration::zero();
+    o.total_timeout = megohttp::Duration::zero();
     Client c(o);
     Request req(Method::Post, to_owning(url_for(srv.port())));
 
@@ -743,7 +743,7 @@ TEST_CASE("late bytes after a receive timeout are not delivered",
 
     ClientOptions o;
     o.recv_timeout = std::chrono::milliseconds(100);
-    o.total_timeout = Duration::zero();
+    o.total_timeout = megohttp::Duration::zero();
     Client c(o);
     Request req(Method::Get, to_owning(url_for(srv.port())));
 

@@ -15,12 +15,16 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 using sock_t = SOCKET;
+constexpr sock_t kInvalidSocket = INVALID_SOCKET;
+inline void socket_close(sock_t s) noexcept { ::closesocket(s); }
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using sock_t = int;
+constexpr sock_t kInvalidSocket = -1;
+inline void socket_close(sock_t s) noexcept { ::close(s); }
 #endif
 
 #if MEGOHTTP_HAS_COROUTINES
@@ -53,7 +57,7 @@ class OneShotServer {
 public:
     bool start() {
         sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (sock_ == INVALID_SOCKET) return false;
+        if (sock_ == kInvalidSocket) return false;
         int yes = 1;
         ::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);
         sockaddr_in a{};
@@ -72,7 +76,7 @@ public:
     uint16_t port() const { return port_; }
 
     void stop() {
-        if (sock_ != INVALID_SOCKET) { ::closesocket(sock_); sock_ = INVALID_SOCKET; }
+        if (sock_ != kInvalidSocket) { socket_close(sock_); sock_ = kInvalidSocket; }
         if (th_.joinable()) th_.join();
     }
 
@@ -84,17 +88,17 @@ private:
     void serve() {
         for (;;) {
             sock_t c = ::accept(sock_, nullptr, nullptr);
-            if (c == INVALID_SOCKET) return;
+            if (c == kInvalidSocket) return;
             char buf[4096];
             ::recv(c, buf, sizeof buf, 0);
             const char* resp =
                 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
             ::send(c, resp, static_cast<int>(std::strlen(resp)), 0);
-            ::closesocket(c);
+            socket_close(c);
         }
     }
 
-    ::SOCKET sock_{INVALID_SOCKET};
+    sock_t sock_{kInvalidSocket};
     uint16_t port_{0};
     std::thread th_;
 };
@@ -231,7 +235,7 @@ TEST_CASE("coroutine request completes against a real server", "[coroutine][clie
 TEST_CASE("cancelling a suspended task ends the request", "[coroutine][cancel]") {
     // A server that accepts but never answers, so the request stays in flight.
     sock_t s = ::socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(s != INVALID_SOCKET);
+    REQUIRE(s != kInvalidSocket);
     int yes = 1;
     ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);
     sockaddr_in a{};
@@ -268,12 +272,12 @@ TEST_CASE("cancelling a suspended task ends the request", "[coroutine][cancel]")
     CHECK(finished.load());
     CHECK(code == -1);   // cancelled -> Result carries an error
 
-    ::closesocket(s);
+    socket_close(s);
 }
 
 TEST_CASE("Client shutdown completes a pending coroutine", "[coroutine][shutdown]") {
     sock_t s = ::socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(s != INVALID_SOCKET);
+    REQUIRE(s != kInvalidSocket);
     int yes = 1;
     ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);
     sockaddr_in a{};
@@ -301,7 +305,7 @@ TEST_CASE("Client shutdown completes a pending coroutine", "[coroutine][shutdown
     REQUIRE(wait_until([&] { return task.done(); }, 8000));
     CHECK(task.await_resume() == -1);
 
-    ::closesocket(s);
+    socket_close(s);
 }
 
 #endif // MEGOHTTP_HAS_COROUTINES

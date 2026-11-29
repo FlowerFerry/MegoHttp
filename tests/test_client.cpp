@@ -922,7 +922,7 @@ TEST_CASE("recv timeout fires when the server never responds", "[client][timeout
 
     ClientOptions o;
     o.recv_timeout = std::chrono::milliseconds(150);
-    o.total_timeout = Duration::zero();
+    o.total_timeout = megohttp::Duration::zero();
     Client client(o);
 
     std::atomic<bool> done{false};
@@ -955,8 +955,8 @@ TEST_CASE("send_timeout bounds the 100-continue wait",
     ClientOptions o;
     o.expect_continue = true;
     o.send_timeout = std::chrono::milliseconds(150);
-    o.recv_timeout = Duration::zero();
-    o.total_timeout = Duration::zero();
+    o.recv_timeout = megohttp::Duration::zero();
+    o.total_timeout = megohttp::Duration::zero();
     Client client(o);
 
     Request req(Method::Post,
@@ -991,7 +991,7 @@ TEST_CASE("recv_timeout is idle, not a whole-response deadline",
 
     ClientOptions o;
     o.recv_timeout = std::chrono::milliseconds(180);
-    o.total_timeout = Duration::zero();
+    o.total_timeout = megohttp::Duration::zero();
     Client client(o);
 
     std::atomic<bool> done{false};

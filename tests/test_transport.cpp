@@ -522,7 +522,7 @@ TEST_CASE("race closes loser", "[transport]") {
     ConnectOptions opts;
     opts.connect_timeout = std::chrono::seconds(10);
     // 0 => every attempt is posted on the next loop turn, so both connect.
-    opts.attempt_delay = Duration::zero();
+    opts.attempt_delay = megohttp::Duration::zero();
 
     std::atomic<int> cb_count{0};
     std::atomic<bool> got_stream{false};
@@ -727,7 +727,7 @@ TEST_CASE("CachingResolver coalesces identical lookups", "[resolver][caching]") 
 
     auto manual = std::make_shared<ManualResolver>();
     CachingResolver::Options opts;
-    opts.cache_ttl = Duration::zero();   // caching off: pure coalescing test
+    opts.cache_ttl = megohttp::Duration::zero();   // caching off: pure coalescing test
     auto caching = std::make_shared<CachingResolver>(ex, manual, opts);
 
     std::atomic<int> answered{0};
@@ -806,7 +806,7 @@ TEST_CASE("CachingResolver caps concurrent upstream lookups", "[resolver][cachin
 
     auto manual = std::make_shared<ManualResolver>();
     CachingResolver::Options opts;
-    opts.cache_ttl = Duration::zero();
+    opts.cache_ttl = megohttp::Duration::zero();
     opts.max_in_flight = 2;
     auto caching = std::make_shared<CachingResolver>(ex, manual, opts);
 
@@ -844,7 +844,7 @@ TEST_CASE("CachingResolver drops a cancelled coalesced waiter", "[resolver][cach
 
     auto manual = std::make_shared<ManualResolver>();
     CachingResolver::Options opts;
-    opts.cache_ttl = Duration::zero();
+    opts.cache_ttl = megohttp::Duration::zero();
     auto caching = std::make_shared<CachingResolver>(ex, manual, opts);
 
     std::atomic<int> fired{0};

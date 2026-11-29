@@ -248,7 +248,7 @@ TEST_CASE("reconnecting ws: backoff is driven by an injected clock, not by sleep
 
     // Virtual time: starts at 0 and only moves when the test says so.
     auto vclock = std::make_shared<TimePoint>(TimePoint{});
-    std::vector<Duration> delays;
+    std::vector<megohttp::Duration> delays;
     std::atomic<int> provider_calls{0};
 
     WebSocketReconnectPolicy policy;
@@ -274,7 +274,7 @@ TEST_CASE("reconnecting ws: backoff is driven by an injected clock, not by sleep
     hooks.now = [vclock]() { return *vclock; };
     // Record the requested delay and run the retry body on the loop right away,
     // advancing virtual time by that delay so the duration budget sees it.
-    hooks.schedule_after = [vclock, &delays, exec](Duration d, std::function<void()> fn) {
+    hooks.schedule_after = [vclock, &delays, exec](megohttp::Duration d, std::function<void()> fn) {
         delays.push_back(d);
         *vclock += d;
         exec->post([fn]() { fn(); });
@@ -343,7 +343,7 @@ TEST_CASE("reconnecting ws: a stable connection decays the budget on virtual tim
 
     ReconnectingWebSocket::TestHooks hooks;
     hooks.now = [vclock]() { return *vclock; };
-    hooks.schedule_after = [vclock, exec](Duration d, std::function<void()> fn) {
+    hooks.schedule_after = [vclock, exec](megohttp::Duration d, std::function<void()> fn) {
         *vclock += d;
         exec->post([fn]() { fn(); });
     };

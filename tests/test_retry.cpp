@@ -389,7 +389,7 @@ TEST_CASE("a date-form Retry-After in the past clamps to zero",
         string_view("Sun, 06 Nov 1994 08:49:00 GMT"),
         string_view("Sun, 06 Nov 1994 08:49:37 GMT"));
     REQUIRE(d.has_value());
-    CHECK(*d == Duration::zero());
+    CHECK(*d == megohttp::Duration::zero());
 }
 
 TEST_CASE("a date-form Retry-After without a Date header is not guessed",
