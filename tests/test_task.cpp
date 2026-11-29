@@ -76,7 +76,19 @@ public:
     uint16_t port() const { return port_; }
 
     void stop() {
-        if (sock_ != kInvalidSocket) { socket_close(sock_); sock_ = kInvalidSocket; }
+        if (sock_ != kInvalidSocket) {
+            // close() alone does not wake a thread blocked in accept() on
+            // Linux/macOS: the in-flight syscall keeps the socket alive, so the
+            // join below would hang forever. shutdown() first makes accept()
+            // return. (Windows' closesocket already wakes it.)
+#if defined(_WIN32)
+            ::shutdown(sock_, SD_BOTH);
+#else
+            ::shutdown(sock_, SHUT_RDWR);
+#endif
+            socket_close(sock_);
+            sock_ = kInvalidSocket;
+        }
         if (th_.joinable()) th_.join();
     }
 

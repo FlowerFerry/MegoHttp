@@ -832,6 +832,7 @@ jobs:
   linux-cxx20:
     name: Linux C++20 GCC x64 | asio + openssl + std | coroutines on | build + test_task
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -894,15 +895,21 @@ jobs:
 
       - name: Run the coroutine suite
         run: |
+          # Bound and case-visible. This step once sat 30 minutes: the binary had
+          # no timeout, and Catch2's stdout is block-buffered when redirected, so
+          # a hung case produced no output at all. `-s` prints the case header
+          # BEFORE the case runs, so the last header names the hang.
           set +e
-          ./build/tests/test_task
+          stdbuf -oL -eL timeout -s TERM 180 \
+            ./build/tests/test_task -s --order lex --colour-mode none
           rc=$?
           if [ "$rc" -ne 0 ]; then
             # A SIGSEGV in a detached-thread coroutine case leaves no useful
             # Catch2 output. Re-run under gdb so the next failure carries a
             # real backtrace instead of another guess.
             echo "::group::test_task gdb backtrace"
-            gdb -batch -ex run -ex "thread apply all bt" --args ./build/tests/test_task || true
+            timeout -s TERM 120 gdb -batch -ex run -ex "thread apply all bt" \
+              --args ./build/tests/test_task || true
             echo "::endgroup::"
           fi
           exit "$rc"
