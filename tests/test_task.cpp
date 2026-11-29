@@ -181,6 +181,23 @@ struct DelayedCompleter {
     }
 };
 
+// A lambda coroutine keeps the implicit object parameter (the closure) in its
+// frame, so a temporary lambda's captures dangle once the call expression ends:
+// the body then touches freed stack slots after resuming on the completer's
+// thread -- SIGSEGV with a corrupt stack under Clang and GCC, silently
+// tolerated by MSVC. Function parameters are COPIED into the frame, so a named
+// function taking references is the safe shape for a coroutine that suspends.
+megohttp::Task<int> suspend_and_resume_from_completer(
+    std::atomic<bool>& resumed, std::atomic<bool>& completer_finished,
+    std::atomic<std::thread::id>& completer_thread, std::thread::id& resume_thread) {
+    megohttp::SuspendedOperation<int> op;
+    op.start = DelayedCompleter{&completer_thread, &completer_finished};
+    const int v = co_await op;
+    resume_thread = std::this_thread::get_id();
+    resumed.store(true);
+    co_return v;
+}
+
 TEST_CASE("SuspendedOperation resumes the coroutine from the completing thread",
           "[coroutine][suspend]") {
     std::atomic<bool> resumed{false};
@@ -190,14 +207,8 @@ TEST_CASE("SuspendedOperation resumes the coroutine from the completing thread",
 
     const auto awaiting_thread = std::this_thread::get_id();
 
-    auto task = [&]() -> megohttp::Task<int> {
-        megohttp::SuspendedOperation<int> op;
-        op.start = DelayedCompleter{&completer_thread, &completer_finished};
-        const int v = co_await op;
-        resume_thread = std::this_thread::get_id();
-        resumed.store(true);
-        co_return v;
-    }();
+    auto task = suspend_and_resume_from_completer(
+        resumed, completer_finished, completer_thread, resume_thread);
 
     // Eager: the body ran up to the suspension point but not past it.
     CHECK(!task.done());
@@ -219,6 +230,32 @@ TEST_CASE("SuspendedOperation resumes the coroutine from the completing thread",
     CHECK(resume_thread != awaiting_thread);
 }
 
+// Same rule as above: a coroutine that suspends must not be a temporary
+// lambda. These are named so the frame holds copied parameters instead of a
+// dangling closure pointer.
+megohttp::Task<int> request_and_record(megohttp::Client& client,
+                                       const megohttp::Request& req,
+                                       std::atomic<bool>& finished, int& status) {
+    auto r = co_await client.request_co(req);
+    status = r ? r.value().head().status_code : -1;
+    finished.store(true);
+    co_return status;
+}
+
+megohttp::Task<int> request_and_mark(megohttp::Client& client,
+                                     const megohttp::Request& req,
+                                     std::atomic<bool>& finished) {
+    auto r = co_await client.request_co(req);
+    finished.store(true);
+    co_return r ? r.value().head().status_code : -1;
+}
+
+megohttp::Task<int> request_status(megohttp::Client& client,
+                                   const megohttp::Request& req) {
+    auto r = co_await client.request_co(req);
+    co_return r ? r.value().head().status_code : -1;
+}
+
 TEST_CASE("coroutine request completes against a real server", "[coroutine][client]") {
     OneShotServer srv;
     REQUIRE(srv.start());
@@ -229,12 +266,7 @@ TEST_CASE("coroutine request completes against a real server", "[coroutine][clie
     std::atomic<bool> finished{false};
     int status = 0;
 
-    auto task = [&]() -> megohttp::Task<int> {
-        auto r = co_await client.request_co(req);
-        status = r ? r.value().head().status_code : -1;
-        finished.store(true);
-        co_return status;
-    }();
+    auto task = request_and_record(client, req, finished, status);
 
     // The request is in flight, so the coroutine is suspended.
     CHECK(!task.done());
@@ -266,11 +298,7 @@ TEST_CASE("cancelling a suspended task ends the request", "[coroutine][cancel]")
     megohttp::Request req(megohttp::Method::Get, url);
 
     std::atomic<bool> finished{false};
-    auto task = [&]() -> megohttp::Task<int> {
-        auto r = co_await client.request_co(req);
-        finished.store(true);
-        co_return r ? r.value().head().status_code : -1;
-    }();
+    auto task = request_and_mark(client, req, finished);
 
     REQUIRE(wait_until([&] { return !task.await_ready(); }, 2000));
 
@@ -305,10 +333,7 @@ TEST_CASE("Client shutdown completes a pending coroutine", "[coroutine][shutdown
     megohttp::string url(("http://127.0.0.1:" + std::to_string(port) + "/").c_str());
     megohttp::Request req(megohttp::Method::Get, url);
 
-    auto task = [&]() -> megohttp::Task<int> {
-        auto r = co_await client.request_co(req);
-        co_return r ? r.value().head().status_code : -1;
-    }();
+    auto task = request_status(client, req);
 
     REQUIRE(wait_until([&] { return !task.await_ready(); }, 2000));
     client.shutdown();

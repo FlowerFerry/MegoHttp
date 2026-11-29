@@ -866,7 +866,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build g++ libssl-dev
+            ninja-build g++ libssl-dev gdb
 
       - name: Configure and build (C++20, coroutines on)
         run: |
@@ -893,7 +893,19 @@ jobs:
           cmake --build build -j 4
 
       - name: Run the coroutine suite
-        run: ./build/tests/test_task
+        run: |
+          set +e
+          ./build/tests/test_task
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # A SIGSEGV in a detached-thread coroutine case leaves no useful
+            # Catch2 output. Re-run under gdb so the next failure carries a
+            # real backtrace instead of another guess.
+            echo "::group::test_task gdb backtrace"
+            gdb -batch -ex run -ex "thread apply all bt" --args ./build/tests/test_task || true
+            echo "::endgroup::"
+          fi
+          exit "$rc"
 
   linux-uvw:
     name: Linux GCC x64 | libuv + openssl + std | uvw on | build only

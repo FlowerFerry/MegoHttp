@@ -22,6 +22,9 @@ TEST_CASE("tls layering is unavailable without a TLS backend", "[tls]") {
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -87,87 +90,222 @@ TlsConfig make_config(const char* hostname, const char* ca) {
     return c;
 }
 
-// Blocking socket exposed as an AsyncByteStream, driven by helper threads. The
-// TLS pump needs real network I/O; this is scaffolding, not part of the library.
+// Blocking socket exposed as an AsyncByteStream.
+//
+// transport.hpp fixes the contract: every completion of an AsyncByteStream
+// fires ON THE LOOP THREAD. This fixture therefore owns one loop thread and
+// delivers all callbacks there. Reads block on their own reader thread (the
+// loop must never block) and post the completion; writes and closes run on
+// the loop. Callers marshal their own stream calls onto the loop through
+// post(); the previous fixture fired read callbacks on detached threads,
+// which let a read and a write enter the same TLS engine at once and corrupt
+// the record stream (mbedTLS: -0x7180 INVALID_MAC / SIGSEGV).
+//
+// Socket state lives in a shared Core so a queued completion never keeps the
+// stream object itself alive: otherwise the last reference could be dropped on
+// the loop thread, where ~PlainSocketStream would join its own thread and throw
+// std::system_error from the destructor.
 class PlainSocketStream : public AsyncByteStream,
                           public std::enable_shared_from_this<PlainSocketStream> {
+    struct Core {
+#if defined(_WIN32)
+        SOCKET sock{INVALID_SOCKET};
+#else
+        int sock{-1};
+#endif
+        std::atomic<bool> open{false};
+        ~Core() {
+            if (!open.exchange(false)) return;
+#if defined(_WIN32)
+            ::closesocket(sock);
+#else
+            ::close(sock);
+#endif
+        }
+        void close() {
+            if (!open.exchange(false)) return;
+#if defined(_WIN32)
+            ::closesocket(sock);
+#else
+            ::close(sock);
+#endif
+        }
+    };
+
 public:
-    ~PlainSocketStream() override { close_now(); }
+    PlainSocketStream() : core_(std::make_shared<Core>()) {}
+
+    ~PlainSocketStream() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        core_->close();
+        // Never join from the loop thread itself: that throws std::system_error.
+        if (worker_.joinable()) {
+            if (worker_.get_id() == std::this_thread::get_id()) worker_.detach();
+            else worker_.join();
+        }
+    }
 
     bool connect_to(uint16_t port) {
 #if defined(_WIN32)
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
-        sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (sock_ == INVALID_SOCKET) return false;
+        core_->sock = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (core_->sock == INVALID_SOCKET) return false;
 #else
-        sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (sock_ < 0) return false;
+        core_->sock = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (core_->sock < 0) return false;
 #endif
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_port = htons(port);
         ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-        if (::connect(sock_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return false;
-        open_ = true;
+        if (::connect(core_->sock, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0)
+            return false;
+        // Bound every blocking call so a stalled peer fails instead of hanging.
+#if defined(_WIN32)
+        DWORD timeout_ms = 10000;
+        ::setsockopt(core_->sock, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&timeout_ms), sizeof timeout_ms);
+        ::setsockopt(core_->sock, SOL_SOCKET, SO_SNDTIMEO,
+                     reinterpret_cast<const char*>(&timeout_ms), sizeof timeout_ms);
+#else
+        timeval tv{};
+        tv.tv_sec = 10;
+        ::setsockopt(core_->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        ::setsockopt(core_->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
+        core_->open = true;
+        worker_ = std::thread([this] { run(); });
         return true;
     }
 
     void start(ReadyCallback cb) override { if (cb) cb(VoidResult{}); }
 
     void async_read_some(ReadCallback cb) override {
+        auto core = core_;
         auto self = shared_from_this();
-        std::thread([self, cb] {
-            int n = ::recv(self->sock_,
-                           reinterpret_cast<char*>(self->read_stage_),
-                           static_cast<int>(sizeof self->read_stage_), 0);
-            if (n <= 0) {
-                self->open_ = false;
-                cb(Result<string_view>{string_view{}});
-            } else {
+        std::thread([core, self, cb] {
+            std::vector<uint8_t> buf(16 * 1024);
+            int n = ::recv(core->sock, reinterpret_cast<char*>(buf.data()),
+                           static_cast<int>(buf.size()), 0);
+            self->post([core, cb, buf = std::move(buf), n] {
+                if (n <= 0) {
+                    core->open = false;
+                    cb(Result<string_view>{string_view{}});
+                    return;
+                }
                 cb(Result<string_view>{string_view{
-                    reinterpret_cast<const char*>(self->read_stage_),
+                    reinterpret_cast<const char*>(buf.data()),
                     static_cast<string_view::size_type>(n)}});
-            }
+            });
         }).detach();
     }
 
     void async_write(const uint8_t* data, size_t size, WriteCallback cb) override {
-        size_t off = 0;
-        while (off < size) {
-            int n = ::send(sock_, reinterpret_cast<const char*>(data) + off,
-                           static_cast<int>(size - off), 0);
-            if (n <= 0) {
-                cb(Result<size_t>{Error{ErrorCode::ConnectionReset, ErrorPhase::Send,
-                                        string("send failed")}});
-                return;
+        // The caller's buffer may change once this returns; copy first.
+        std::vector<uint8_t> copy(data, data + size);
+        post([core = core_, copy = std::move(copy), cb] {
+            size_t off = 0;
+            while (off < copy.size()) {
+                int n = ::send(core->sock, reinterpret_cast<const char*>(copy.data()) + off,
+                               static_cast<int>(copy.size() - off), 0);
+                if (n <= 0) {
+                    cb(Result<size_t>{Error{ErrorCode::ConnectionReset, ErrorPhase::Send,
+                                            string("send failed")}});
+                    return;
+                }
+                off += static_cast<size_t>(n);
             }
-            off += static_cast<size_t>(n);
-        }
-        cb(Result<size_t>{size});
+            cb(Result<size_t>{copy.size()});
+        });
     }
 
-    void async_close(CloseCallback cb) override { close_now(); if (cb) cb(); }
-    bool is_open() const noexcept override { return open_; }
+    void async_close(CloseCallback cb) override {
+        post([core = core_, cb] {
+            core->close();
+            if (cb) cb();
+        });
+    }
+
+    bool is_open() const noexcept override { return core_->open.load(); }
+
+    // Runs `fn` on the fixture's loop thread. Tests use it to issue TlsStream
+    // calls from the same thread that receives the completions.
+    void post(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) return;
+            tasks_.push_back(std::move(fn));
+        }
+        cv_.notify_one();
+    }
 
 private:
-    void close_now() {
-        if (!open_) return;
-        open_ = false;
-#if defined(_WIN32)
-        ::closesocket(sock_);
-#else
-        ::close(sock_);
-#endif
+    void run() {
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
+                if (stop_ && tasks_.empty()) return;
+                fn = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            fn();
+        }
     }
 
-#if defined(_WIN32)
-    SOCKET sock_{INVALID_SOCKET};
-#else
-    int sock_{-1};
-#endif
-    bool open_{false};
-    uint8_t read_stage_[16 * 1024]{};
+    std::shared_ptr<Core> core_;
+    std::thread worker_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> tasks_;
+    bool stop_{false};
+};
+
+// Mirrors TlsStream's async surface but issues every call on the fixture loop,
+// so the caller never races the completion thread. Reads of finished state
+// (handshake_complete / tls_protocol / is_open) stay direct.
+class LoopTls {
+public:
+    LoopTls(PlainSocketStream* loop, std::shared_ptr<TlsStream> tls)
+        : loop_(loop), tls_(std::move(tls)) {}
+
+    void start(AsyncByteStream::ReadyCallback cb) {
+        auto tls = tls_;
+        loop_->post([tls, cb] { tls->start(cb); });
+    }
+    void async_read_some(AsyncByteStream::ReadCallback cb) {
+        auto tls = tls_;
+        loop_->post([tls, cb] { tls->async_read_some(cb); });
+    }
+    void async_write(const uint8_t* data, size_t size,
+                     AsyncByteStream::WriteCallback cb) {
+        std::vector<uint8_t> copy(data, data + size);
+        auto tls = tls_;
+        loop_->post([tls, copy = std::move(copy), cb] {
+            tls->async_write(copy.data(), copy.size(), cb);
+        });
+    }
+    void async_close(AsyncByteStream::CloseCallback cb) {
+        auto tls = tls_;
+        loop_->post([tls, cb] { tls->async_close(cb); });
+    }
+    bool is_open() const noexcept { return tls_->is_open(); }
+    std::shared_ptr<AsyncByteStream> as_stream() const { return tls_; }
+    bool handshake_complete() const noexcept { return tls_->handshake_complete(); }
+    string tls_protocol() const { return to_string(tls_->tls_protocol()); }
+    void set_error_phase(ErrorPhase h, ErrorPhase p) noexcept {
+        tls_->set_error_phase(h, p);
+    }
+
+private:
+    PlainSocketStream* loop_;
+    std::shared_ptr<TlsStream> tls_;
 };
 
 // Runs a Python server script and reads its "READY ..." line, then kills it by
@@ -250,19 +388,37 @@ struct HandshakeResult {
     std::atomic<int> phase{0};
 };
 
-std::shared_ptr<TlsStream> start_tls(std::shared_ptr<AsyncByteStream> underlying,
-                                     const TlsConfig& cfg,
-                                     HandshakeResult* out) {
+// Builds a TlsStream over `underlying` and starts the handshake on `loop`.
+std::shared_ptr<LoopTls> start_tls(PlainSocketStream& loop,
+                                   std::shared_ptr<AsyncByteStream> underlying,
+                                   const TlsConfig& cfg,
+                                   HandshakeResult* out) {
     auto tls = make_tls_stream(std::move(underlying), cfg);
-    tls->start([out](VoidResult r) {
-        out->called = true;
-        out->ok = static_cast<bool>(r);
-        if (!r) {
-            out->code = static_cast<int>(r.error().code());
-            out->phase = static_cast<int>(r.error().phase());
-        }
+    loop.post([tls, out] {
+        tls->start([out](VoidResult r) {
+            out->called = true;
+            out->ok = static_cast<bool>(r);
+            if (!r) {
+                out->code = static_cast<int>(r.error().code());
+                out->phase = static_cast<int>(r.error().phase());
+            }
+        });
     });
-    return tls;
+    return std::make_shared<LoopTls>(&loop, tls);
+}
+
+// Single-layer convenience: the loop stream is also the stream being wrapped.
+std::shared_ptr<LoopTls> start_tls(PlainSocketStream& loop, const TlsConfig& cfg,
+                                   HandshakeResult* out) {
+    return start_tls(loop, std::shared_ptr<AsyncByteStream>(loop.shared_from_this()),
+                     cfg, out);
+}
+
+// Nested layer: the underlying stream is a previously started LoopTls.
+std::shared_ptr<LoopTls> start_tls(PlainSocketStream& loop,
+                                   const std::shared_ptr<LoopTls>& underlying,
+                                   const TlsConfig& cfg, HandshakeResult* out) {
+    return start_tls(loop, underlying->as_stream(), cfg, out);
 }
 
 } // namespace
@@ -285,7 +441,7 @@ TEST_CASE("tls stream nests inside another tls stream", "[tls][layering]") {
     REQUIRE(raw->connect_to(outer_port));
 
     HandshakeResult outer_hs;
-    auto outer = start_tls(raw, make_config("localhost", "ca.pem"), &outer_hs);
+    auto outer = start_tls(*raw, make_config("localhost", "ca.pem"), &outer_hs);
     REQUIRE(outer);
     REQUIRE(wait_until([&] { return outer_hs.called.load(); }));
     REQUIRE(outer_hs.ok.load());
@@ -294,7 +450,7 @@ TEST_CASE("tls stream nests inside another tls stream", "[tls][layering]") {
     // special-casing anywhere -- that is the whole point of putting TLS on
     // AsyncByteStream.
     HandshakeResult inner_hs;
-    auto inner = start_tls(outer, make_config("localhost", "ca.pem"), &inner_hs);
+    auto inner = start_tls(*raw, outer, make_config("localhost", "ca.pem"), &inner_hs);
     REQUIRE(inner);
     REQUIRE(wait_until([&] { return inner_hs.called.load(); }));
     CHECK(inner_hs.ok.load());
@@ -312,12 +468,12 @@ TEST_CASE("tls nesting carries application data both directions", "[tls][layerin
     REQUIRE(raw->connect_to(srv.port(0)));
 
     HandshakeResult outer_hs;
-    auto outer = start_tls(raw, make_config("localhost", "ca.pem"), &outer_hs);
+    auto outer = start_tls(*raw, make_config("localhost", "ca.pem"), &outer_hs);
     REQUIRE(wait_until([&] { return outer_hs.called.load(); }));
     REQUIRE(outer_hs.ok.load());
 
     HandshakeResult inner_hs;
-    auto inner = start_tls(outer, make_config("localhost", "ca.pem"), &inner_hs);
+    auto inner = start_tls(*raw, outer, make_config("localhost", "ca.pem"), &inner_hs);
     REQUIRE(wait_until([&] { return inner_hs.called.load(); }));
     REQUIRE(inner_hs.ok.load());
 
@@ -373,14 +529,14 @@ TEST_CASE("inner handshake failure does not corrupt the outer layer", "[tls][lay
     REQUIRE(raw->connect_to(srv.port(0)));
 
     HandshakeResult outer_hs;
-    auto outer = start_tls(raw, make_config("localhost", "ca.pem"), &outer_hs);
+    auto outer = start_tls(*raw, make_config("localhost", "ca.pem"), &outer_hs);
     REQUIRE(wait_until([&] { return outer_hs.called.load(); }));
     REQUIRE(outer_hs.ok.load());
 
     // Inner layer asks for a name the certificate does not cover: the inner
     // handshake must fail with a hostname error, not a generic one.
     HandshakeResult inner_hs;
-    auto inner = start_tls(outer, make_config("not-in-the-cert.example", "ca.pem"),
+    auto inner = start_tls(*raw, outer, make_config("not-in-the-cert.example", "ca.pem"),
                            &inner_hs);
     REQUIRE(wait_until([&] { return inner_hs.called.load(); }));
     CHECK(!inner_hs.ok.load());
@@ -436,12 +592,12 @@ TEST_CASE("large payload crosses both layers without loss", "[tls][layering][bac
     REQUIRE(raw->connect_to(srv.port(0)));
 
     HandshakeResult outer_hs;
-    auto outer = start_tls(raw, make_config("localhost", "ca.pem"), &outer_hs);
+    auto outer = start_tls(*raw, make_config("localhost", "ca.pem"), &outer_hs);
     REQUIRE(wait_until([&] { return outer_hs.called.load(); }));
     REQUIRE(outer_hs.ok.load());
 
     HandshakeResult inner_hs;
-    auto inner = start_tls(outer, make_config("localhost", "ca.pem"), &inner_hs);
+    auto inner = start_tls(*raw, outer, make_config("localhost", "ca.pem"), &inner_hs);
     REQUIRE(wait_until([&] { return inner_hs.called.load(); }));
     REQUIRE(inner_hs.ok.load());
 
@@ -544,7 +700,7 @@ TEST_CASE("closing during the handshake terminates without hanging", "[tls][canc
     REQUIRE(raw->connect_to(srv.port(0)));
 
     HandshakeResult hs;
-    auto tls = start_tls(raw, make_config("localhost", "ca.pem"), &hs);
+    auto tls = start_tls(*raw, make_config("localhost", "ca.pem"), &hs);
 
     // Do not wait for the handshake: close while it is still in flight.
     std::atomic<bool> closed{false};
@@ -562,7 +718,7 @@ TEST_CASE("close after the handshake completes exactly once", "[tls][cancel]") {
     REQUIRE(raw->connect_to(srv.port(0)));
 
     HandshakeResult hs;
-    auto tls = start_tls(raw, make_config("localhost", "ca.pem"), &hs);
+    auto tls = start_tls(*raw, make_config("localhost", "ca.pem"), &hs);
     REQUIRE(wait_until([&] { return hs.called.load(); }));
     REQUIRE(hs.ok.load());
 
@@ -587,7 +743,7 @@ TEST_CASE("a second outstanding read is rejected, not queued", "[tls][cancel]") 
     REQUIRE(raw->connect_to(srv.port(0)));
 
     HandshakeResult hs;
-    auto tls = start_tls(raw, make_config("localhost", "ca.pem"), &hs);
+    auto tls = start_tls(*raw, make_config("localhost", "ca.pem"), &hs);
     REQUIRE(wait_until([&] { return hs.called.load(); }));
     REQUIRE(hs.ok.load());
 
@@ -611,7 +767,7 @@ TEST_CASE("write on a closed stream is rejected", "[tls][cancel]") {
     REQUIRE(raw->connect_to(srv.port(0)));
 
     HandshakeResult hs;
-    auto tls = start_tls(raw, make_config("localhost", "ca.pem"), &hs);
+    auto tls = start_tls(*raw, make_config("localhost", "ca.pem"), &hs);
     REQUIRE(wait_until([&] { return hs.called.load(); }));
     REQUIRE(hs.ok.load());
 
@@ -626,7 +782,10 @@ TEST_CASE("write on a closed stream is rejected", "[tls][cancel]") {
             write_called = true;
             if (!r) write_code = static_cast<int>(r.error().code());
         });
-    CHECK(write_called.load());
+    // The call is marshalled onto the loop, so the rejection is observed
+    // asynchronously here; the synchronous contract is covered directly in
+    // test_tls_stream.cpp ("tls write before the handshake is rejected").
+    REQUIRE(wait_until([&] { return write_called.load(); }));
     CHECK(static_cast<ErrorCode>(write_code.load()) == ErrorCode::InvalidArgument);
 }
 

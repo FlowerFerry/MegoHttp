@@ -26,6 +26,12 @@
 // must synchronize with the producer before the Task goes out of scope —
 // e.g. join the completing thread, or destroy the Client/executor first.
 // co_await from an outer coroutine needs no such synchronization.
+//
+// Consequence for lambda coroutines: a lambda coroutine keeps the implicit
+// object parameter (the closure) in its frame, so the captures of a temporary
+// lambda dangle as soon as the call expression ends. A body that suspends must
+// be a named function (parameters are copied into the frame) or a lambda held
+// in a variable that outlives the Task.
 
 #include <megohttp/config.hpp>
 

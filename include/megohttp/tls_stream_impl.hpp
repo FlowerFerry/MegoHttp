@@ -120,6 +120,12 @@ struct TlsStream::Impl {
     ErrorPhase handshake_phase_{ErrorPhase::TlsHandshake};
     ErrorPhase protocol_phase_{ErrorPhase::Receive};
 
+    // Why the stream entered State::Failed, so a later call reports the original
+    // reason instead of a bare "TLS stream has failed". Shared by both backends
+    // and must stay outside the per-backend member blocks: with TLS_NONE the
+    // failure paths below still reference it.
+    string failure_reason_;
+
     // Callbacks. Each fires at most once.
     ReadyCallback  ready_cb_;
     ReadCallback   read_cb_;
@@ -578,6 +584,10 @@ inline TlsStream::Impl::~Impl() {
 inline void TlsStream::Impl::fail(ErrorCode code, ErrorPhase phase, const char* what) {
     if (state_ == State::Failed || state_ == State::Closed) return;
     state_ = State::Failed;
+    // Remember why: a later call on the failed stream reports "has failed", and
+    // without this the original reason was lost (CI could only see the generic
+    // text). The first failure is the interesting one.
+    failure_reason_ = what ? what : "";
     Error err{code, phase, format("{}", what)};
     if (!handshake_complete_) { finish_ready(VoidResult{err}); return; }
 
@@ -801,7 +811,14 @@ inline void TlsStream::Impl::pump() {
                 plain_in_pos_ += static_cast<size_t>(n);
                 if (plain_in_pos_ >= plain_in_.size()) finish_write(Result<size_t>{plain_in_.size()});
             } else if (n != MBEDTLS_ERR_SSL_WANT_READ && n != MBEDTLS_ERR_SSL_WANT_WRITE) {
-                fail(ErrorCode::ConnectionReset, protocol_phase_, "TLS write failed");
+                // Carry the real mbedTLS code: the generic text made this
+                // failure undiagnosable from CI (see the layered-TLS test).
+                char detail[128] = {0};
+                char msg[200] = {0};
+                mbedtls_strerror(n, detail, sizeof detail);
+                std::snprintf(msg, sizeof msg, "TLS write failed: -0x%04X %s",
+                              static_cast<unsigned>(-n), detail);
+                fail(ErrorCode::ConnectionReset, protocol_phase_, msg);
                 break;
             }
 #endif
@@ -829,7 +846,12 @@ inline void TlsStream::Impl::pump() {
             } else if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
                 finish_read(Result<string_view>{string_view{}});
             } else if (n != MBEDTLS_ERR_SSL_WANT_READ && n != MBEDTLS_ERR_SSL_WANT_WRITE) {
-                fail(ErrorCode::ConnectionReset, protocol_phase_, "TLS read failed");
+                char detail[128] = {0};
+                char msg[200] = {0};
+                mbedtls_strerror(n, detail, sizeof detail);
+                std::snprintf(msg, sizeof msg, "TLS read failed: -0x%04X %s",
+                              static_cast<unsigned>(-n), detail);
+                fail(ErrorCode::ConnectionReset, protocol_phase_, msg);
                 break;
             }
 #endif
@@ -870,7 +892,13 @@ inline void TlsStream::Impl::pump() {
 inline void TlsStream::Impl::on_underlying_read(Result<string_view> r) {
     read_pending_ = false;
     if (!r) {
-        fail(ErrorCode::ConnectionReset, protocol_phase_, "underlying read failed");
+        // Keep the underlying layer's own reason: a bare "underlying read
+        // failed" hides which of the two TLS layers broke first.
+        char msg[256] = {0};
+        std::snprintf(msg, sizeof msg, "underlying read failed: %.*s",
+                      static_cast<int>(r.error().message().size()),
+                      r.error().message().data());
+        fail(ErrorCode::ConnectionReset, protocol_phase_, msg);
         return;
     }
     const string_view v = r.value();
@@ -903,9 +931,12 @@ inline void TlsStream::Impl::on_underlying_read(Result<string_view> r) {
 inline void TlsStream::Impl::on_underlying_write(Result<size_t> r) {
     write_pending_ = false;
     if (!r) {
+        char msg[256] = {0};
+        std::snprintf(msg, sizeof msg, "underlying write failed: %.*s",
+                      static_cast<int>(r.error().message().size()),
+                      r.error().message().data());
         fail(ErrorCode::ConnectionReset,
-             handshake_complete_ ? protocol_phase_ : handshake_phase_,
-             "underlying write failed");
+             handshake_complete_ ? protocol_phase_ : handshake_phase_, msg);
         return;
     }
     const size_t n = r.value();
@@ -983,8 +1014,11 @@ inline void TlsStream::async_read_some(ReadCallback cb) {
         return;
     }
     if (impl_->state_ == Impl::State::Failed) {
-        cb(Result<string_view>{Error{ErrorCode::ConnectionClosed, impl_->protocol_phase_,
-                                     string("TLS stream has failed")}});
+        cb(Result<string_view>{Error{
+            ErrorCode::ConnectionClosed, impl_->protocol_phase_,
+            impl_->failure_reason_.empty()
+                ? string("TLS stream has failed")
+                : format("TLS stream has failed: {}", impl_->failure_reason_)}});
         return;
     }
     if (impl_->state_ == Impl::State::Closed) {
