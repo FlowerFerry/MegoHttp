@@ -293,7 +293,7 @@ jobs:
 
       - name: Run core tests
         run: |
-          ctest --test-dir build --output-on-failure \
+          ctest --test-dir build --output-on-failure --timeout 240 \
             -R '^(test_core|test_http|test_dns_wire|test_content_type|test_content_range|test_multipart|test_multipart_response)$'
 
   # ---------------------------------------------------------------------------
@@ -1124,8 +1124,33 @@ jobs:
           cmake --build build -j 4
 
   linux-sanitizer:
-    name: Linux Clang x64 | asio + tls-none + std | features off | asan+ubsan, 8-suite test
+    name: Linux Clang x64 | asio + tls-none + std | asan+ubsan, ${{ matrix.group }} | build + test
     runs-on: ubuntu-latest
+    # One suite group per job. The single-job form ran 4h50m once: the whole
+    # build was 6.7 min, then one ctest step sat for 282 min with no per-test
+    # bound, so a hanging binary was indistinguishable from a slow one. The
+    # split plus `ctest --timeout` names the suite in the job name and fails
+    # it in minutes instead of hours.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: core
+            targets: test_core
+            regex: '^(test_core)$'
+          - group: http
+            targets: test_http
+            regex: '^(test_http)$'
+          - group: dns-content
+            targets: test_dns_wire test_content_type test_content_range
+            regex: '^(test_dns_wire|test_content_type|test_content_range)$'
+          - group: multipart
+            targets: test_multipart test_multipart_response
+            regex: '^(test_multipart|test_multipart_response)$'
+          - group: client
+            targets: test_client
+            regex: '^(test_client)$'
     steps:
       - uses: actions/checkout@v4
 
@@ -1162,7 +1187,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build clang
 
-      - name: Configure and build with ASan + UBSan
+      - name: Configure and build ${{ matrix.group }} with ASan + UBSan
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -1185,15 +1210,15 @@ jobs:
             -DMGHTTP_ENABLE_DOH=OFF \
             -DMGHTTP_BUILD_TESTS=ON \
             -DMGHTTP_BUILD_EXAMPLES=OFF
-          cmake --build build -j 4
+          cmake --build build --target ${{ matrix.targets }} -j 4
 
-      - name: Run the portable suites under the sanitizers
+      - name: Run ${{ matrix.group }} under the sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
         run: |
-          ctest --test-dir build --output-on-failure \
-            -R '^(test_core|test_http|test_dns_wire|test_content_type|test_content_range|test_multipart|test_multipart_response|test_client)$'
+          ctest --test-dir build --output-on-failure --timeout 240 \
+            -R '${{ matrix.regex }}'
 
   linux-examples:
     name: Linux GCC x64 | libuv + openssl + std | examples on | build + run offline examples
