@@ -1204,6 +1204,16 @@ TEST_CASE("multipart backpressure works through an HTTPS proxy CONNECT tunnel",
     UNSCOPED_INFO("paused=" << was_paused.load() << " bytes=" << sink->bytes.load()
                  << " begun=" << sink->begun.load() << " ended=" << sink->ended.load()
                  << " completions=" << sink->completions.load());
+    if (!r) {
+        // Without the code/phase a failed streaming request is indistinguishable
+        // from a truncated body, a peer reset or a timeout in the log.
+        UNSCOPED_INFO("request failed: " << megohttp::to_string(r.error().code())
+                     << " (" << static_cast<int>(r.error().code()) << ")");
+        UNSCOPED_INFO("phase: " << megohttp::to_string(r.error().phase()));
+        UNSCOPED_INFO("msg-len=" << r.error().message().size());
+        UNSCOPED_INFO("msg: " << std::string(r.error().message().data(),
+                                               r.error().message().size()));
+    }
     REQUIRE(r);
     CHECK(r.value().head().status_code == 200);
     CHECK(r.value().body_is_buffered() == false);

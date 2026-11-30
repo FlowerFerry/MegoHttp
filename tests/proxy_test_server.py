@@ -89,17 +89,23 @@ class Recorder:
             return list(self.requests)
 
 
-def relay(src, dst):
+def relay(src, dst, tag=""):
     """Copy bytes one way until EOF. Owns the sockets."""
+    total = 0
     try:
         while True:
             chunk = src.recv(65536)
             if not chunk:
                 break
+            total += len(chunk)
             dst.sendall(chunk)
-    except OSError:
-        pass
+    except OSError as e:
+        # Swallowing this makes a torn-down tunnel look identical to a clean end
+        # of stream on the client side, so print which direction stopped, why,
+        # and how many bytes it had carried.
+        log("relay %s: %s after %d bytes" % (tag, type(e).__name__, total))
     finally:
+        log("relay %s: end of stream after %d bytes" % (tag, total))
         try:
             dst.shutdown(socket.SHUT_WR)
         except OSError:
@@ -183,8 +189,8 @@ def handle_forward(client, recorder, use_tls, require_auth=False, first=b""):
         rebuilt.append(f"{name}: {value}")
     upstream.sendall("\r\n".join(rebuilt).encode("latin-1") + b"\r\n\r\n" + leftover)
 
-    t1 = threading.Thread(target=relay, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=relay, args=(upstream, client), daemon=True)
+    t1 = threading.Thread(target=relay, args=(client, upstream, "client->target"), daemon=True)
+    t2 = threading.Thread(target=relay, args=(upstream, client, "target->client"), daemon=True)
     t1.start()
     t2.start()
     t1.join()
@@ -249,8 +255,8 @@ def handle_connect(client, recorder, use_tls, require_auth=False, first=b"",
     if leftover:
         upstream.sendall(leftover)
 
-    t1 = threading.Thread(target=relay, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=relay, args=(upstream, client), daemon=True)
+    t1 = threading.Thread(target=relay, args=(client, upstream, "client->target"), daemon=True)
+    t2 = threading.Thread(target=relay, args=(upstream, client, "target->client"), daemon=True)
     t1.start()
     t2.start()
     t1.join()
@@ -379,8 +385,8 @@ def handle_socks5(client, recorder, require_auth, name_map=None):
         return
 
     client.sendall(bytes([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
-    t1 = threading.Thread(target=relay, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=relay, args=(upstream, client), daemon=True)
+    t1 = threading.Thread(target=relay, args=(client, upstream, "client->target"), daemon=True)
+    t2 = threading.Thread(target=relay, args=(upstream, client, "target->client"), daemon=True)
     t1.start()
     t2.start()
     t1.join()

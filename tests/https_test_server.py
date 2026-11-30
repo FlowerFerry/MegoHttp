@@ -193,8 +193,11 @@ def main():
                         time.sleep(args.pace_delay)
             else:
                 conn.sendall(resp)
-        except Exception:
-            pass
+        except Exception as e:
+            # Never swallow silently: the client only sees a closed connection,
+            # so the reason it closed has to be visible here or it is lost.
+            print("[https_test_server] serve: %s: %s" % (type(e).__name__, e),
+                  file=sys.stderr, flush=True)
         finally:
             try:
                 conn.close()

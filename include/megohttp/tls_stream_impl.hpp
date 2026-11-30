@@ -143,6 +143,10 @@ struct TlsStream::Impl {
     size_t plain_in_pos_{0};
 
     bool read_pending_{false};
+    // The underlying stream reached EOF. It is not reported upwards yet: the
+    // engine may still hold whole records the peer sent before closing, and a
+    // reader that arrives later must get them instead of a bare EOF.
+    bool peer_eof_{false};
     bool write_pending_{false};
     bool pumping_{false};
     bool pump_again_{false};
@@ -703,6 +707,12 @@ inline void TlsStream::Impl::pump() {
 
     do {
         pump_again_ = false;
+        // Whether this pass handed the caller any bytes. finish_read() runs the
+        // caller's continuation synchronously and that continuation is free to
+        // ask for the next read right away, which re-arms read_cb_. Reporting
+        // EOF in the same pass would then cut off the records still queued in
+        // rbio_ -- exactly the truncation this pump is meant to avoid.
+        bool delivered = false;
 
         if (state_ == State::Closed || state_ == State::Failed) break;
 
@@ -717,7 +727,9 @@ inline void TlsStream::Impl::pump() {
                 });
         }
 
-        if (!read_pending_ && state_ != State::Closed) {
+        // Nothing to pull once the peer has EOF'd; arming another read would
+        // just return EOF again.
+        if (!read_pending_ && !peer_eof_ && state_ != State::Closed) {
             read_pending_ = true;
             std::weak_ptr<TlsStream> w = self_;
             underlying_->async_read_some(
@@ -862,6 +874,27 @@ inline void TlsStream::Impl::pump() {
                 string_view{reinterpret_cast<const char*>(plain_.data()),
                             static_cast<string_view::size_type>(plain_.size())}});
             plain_.clear();
+            delivered = true;
+        }
+
+        // The peer closed and the engine has been drained. Report the end of
+        // the stream only now: everything it sent before closing has already
+        // been handed to the caller in the passes above. Reporting EOF earlier
+        // (at the moment the underlying read saw it) threw away records that
+        // were still buffered, turning "peer closed while the caller was
+        // paused" into a truncation.
+        if (!delivered && peer_eof_ && state_ == State::Open && read_cb_ && plain_.empty()) {
+            state_ = State::Closed;
+            finish_read(Result<string_view>{string_view{}});
+            // A pending write must also reach a terminal state: a clean EOF
+            // means the peer is gone, so those bytes were never acknowledged.
+            if (write_cb_) {
+                finish_write(Result<size_t>{Error{ErrorCode::ConnectionClosed,
+                                                  protocol_phase_,
+                                                  string("connection closed with a write pending")}});
+            }
+            notify_closed();
+            break;
         }
 
         if (close_requested_ && state_ != State::Failed) {
@@ -913,18 +946,14 @@ inline void TlsStream::Impl::on_underlying_read(Result<string_view> r) {
                  "connection closed during handshake");
             return;
         }
-        state_ = State::Closed;
-        if (read_cb_) finish_read(Result<string_view>{string_view{}});
-        // A pending write must also reach a terminal state: a clean EOF means
-        // the peer is gone, so those bytes were never acknowledged. Leaving the
-        // callback unserviced would hang the writer forever -- fail() already
-        // covers the error paths, this is the clean-EOF one.
-        if (write_cb_) {
-            finish_write(Result<size_t>{Error{ErrorCode::ConnectionClosed,
-                                              protocol_phase_,
-                                              string("connection closed with a write pending")}});
-        }
-        notify_closed();
+        if (state_ == State::Closed) return;
+        // EOF is not the end of the readable data. This layer keeps a read
+        // outstanding, so records the peer sent before closing are already
+        // buffered in enc_in_/rbio_. Draining them here is what lets a caller
+        // that was paused when the peer hung up still receive the body; the
+        // pump reports the real end of stream once nothing is left.
+        peer_eof_ = true;
+        pump();
         return;
     }
     enc_in_.insert(enc_in_.end(),
