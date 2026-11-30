@@ -97,7 +97,24 @@ public:
 
     void stop() {
         if (stopped_.exchange(true)) return;
-        if (listen_ != kInvalid) { closesock(listen_); listen_ = kInvalid; }
+        if (listen_ != kInvalid) {
+#if defined(_WIN32)
+            closesock(listen_);
+#else
+            // close() alone does NOT wake a thread blocked in accept() on
+            // Linux, so the join() below would hang until the harness kills
+            // the binary (close(2), "Multithreaded processes and close()": the
+            // in-flight syscall holds a reference to the open file description
+            // and keeps it alive until the call returns). shutdown() first
+            // drives the listener out of the listening state, which makes the
+            // blocked accept() fail with EINVAL; run() then breaks out and the
+            // join completes. Asio's async_accept cancellation does not help
+            // here: this fixture uses raw accepting sockets, not an acceptor.
+            ::shutdown(listen_, SHUT_RDWR);
+            closesock(listen_);
+#endif
+            listen_ = kInvalid;
+        }
         if (thread_.joinable()) thread_.join();
     }
 
