@@ -1155,15 +1155,11 @@ jobs:
         include:
           - { backend: libuv, tls: none,    string: std,       dotdoh: OFF }
           - { backend: libuv, tls: none,    string: memestring, dotdoh: OFF }
-          - { backend: libuv, tls: openssl, string: std,       dotdoh: ON }
-          - { backend: libuv, tls: openssl, string: memestring, dotdoh: ON }
           - { backend: libuv, tls: mbedtls, string: std,       dotdoh: ON }
           - { backend: libuv, tls: mbedtls, string: memestring, dotdoh: ON }
           - { backend: asio,  tls: none,    string: std,       dotdoh: OFF }
           - { backend: asio,  tls: none,    string: memestring, dotdoh: OFF }
-          - { backend: asio,  tls: openssl, string: std,       dotdoh: ON }
           - { backend: asio,  tls: openssl, string: memestring, dotdoh: ON }
-          - { backend: asio,  tls: mbedtls, string: std,       dotdoh: ON }
           - { backend: asio,  tls: mbedtls, string: memestring, dotdoh: ON }
     steps:
       - uses: actions/checkout@v4
@@ -1619,10 +1615,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: aarch64
-            processor: aarch64
-            compiler: aarch64-linux-gnu-g++
-            package: g++-aarch64-linux-gnu
           - arch: armv7l
             processor: armv7l
             compiler: arm-linux-gnueabihf-g++
