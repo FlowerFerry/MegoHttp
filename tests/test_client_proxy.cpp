@@ -170,8 +170,17 @@ class ProxyServer {
 public:
     bool start(const std::string& mode, const std::string& extra = "") {
         recording_ = temp_path();
+        // The fixture learns where to dump its observations through the
+        // environment, so it has to be set in THIS process before the child is
+        // spawned (children inherit the environment). BOTH platforms need it:
+        // without it proxy_test_server.py's dump_path() returns None, the dump
+        // loop skips every iteration, no recording file is ever written, and
+        // every recording_contains() check fails while recording() quietly
+        // reports "[]" as if the proxy had seen nothing.
 #if defined(_WIN32)
         _putenv_s("MEGOHTTP_PROXY_RECORDING", recording_.c_str());
+#else
+        ::setenv("MEGOHTTP_PROXY_RECORDING", recording_.c_str(), 1);
 #endif
         std::string cmd = MEGHTTP_PYTHON " \"" + std::string(MEGOHTTP_TESTS_DIR) +
                           "/proxy_test_server.py\" --mode " + mode + " " + extra;
