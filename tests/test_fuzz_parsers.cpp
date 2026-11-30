@@ -40,6 +40,11 @@
 #include <megohttp/dns_wire.hpp>
 #include <megohttp/http.hpp>
 #include <megohttp/multipart_response.hpp>
+#include <megohttp/sse.hpp>
+#include <megohttp/websocket.hpp>
+#if MEGOHTTP_HAS_WEBSOCKET_DEFLATE
+#   include <megohttp/websocket_deflate.hpp>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -194,6 +199,57 @@ std::string mutate(std::string s, std::mt19937& rng) {
     }
     return s;
 }
+
+// SSE seeds: a normal event, comments/heartbeats, CRLF and lone CR line ends,
+// multi-line data, retry/id fields, an id containing NUL (WHATWG: ignore), a
+// BOM at the start, and a truncated event that must not dispatch at EOF.
+std::vector<std::string> sse_seeds() {
+    return {
+        "data: hello\n\n",
+        ": heartbeat\n\n",
+        "event: tick\r\ndata: 1\r\n\r\n",
+        "data: a\rdata: b\r\r",
+        "data: line1\ndata: line2\n\n",
+        "retry: 1500\ndata: x\n\n",
+        std::string("id: a\0b\ndata: x\n\n", 17),
+        "\xEF\xBB\xBF" "data: bom\n\n",
+        "data: never dispatched",
+        "data\n\n",
+    };
+}
+
+// WebSocket frame seeds. Server frames are unmasked; the masked one must be
+// rejected, and the illegal opcode / control-frame cases exercise the protocol
+// error branches rather than the happy path.
+std::vector<std::vector<uint8_t>> ws_frame_seeds() {
+    return {
+        {0x81, 0x05, 'h', 'e', 'l', 'l', 'o'},                       // text, FIN
+        {0x01, 0x03, 'a', 'b', 'c', 0x80, 0x02, 'd', 'e'},           // fragmented + continuation
+        {0x89, 0x00},                                                // ping
+        {0x88, 0x02, 0x03, 0xE8},                                    // close 1000
+        {0x81, 0x7E, 0x00, 0x03, 'x', 'y', 'z'},                     // 16-bit length
+        {0x81, 0x85, 1, 2, 3, 4, 'a', 'b', 'c', 'd', 'e'},           // masked (illegal from a server)
+        {0x83, 0x00},                                                // reserved opcode
+        {0x89, 0x02, 'p', 'q'},                                      // ping with payload
+        {0x81, 0x05, 'h', 'e'},                                      // truncated payload
+    };
+}
+
+struct SseSink : SseParser::Callbacks {
+    size_t events = 0;
+    VoidResult on_event(const SseEvent&) override { ++events; return VoidResult{}; }
+    void on_comment(string_view) override {}
+};
+
+struct WsFuzzSink : WsFrameDecoder::Callbacks {
+    size_t controls = 0;
+    size_t messages = 0;
+    VoidResult on_control(const WsFrame&) override { ++controls; return VoidResult{}; }
+    VoidResult on_message(WsMessageType, const byte_buffer&, bool) override {
+        ++messages;
+        return VoidResult{};
+    }
+};
 
 } // namespace
 
@@ -365,6 +421,156 @@ TEST_CASE("DNS query builder round-trips every fuzzed query", "[fuzz][dns]") {
         CHECK_FALSE(parsed.value().is_response);
     }
 }
+
+TEST_CASE("SSE parser survives mutated input", "[fuzz][sse]") {
+    // Task book 13.6: SSE gets its own entry point, using the production
+    // SseParser. Every run is bounded by the parser's own limits.
+    std::mt19937 rng(0x55EE1234u);
+    size_t events = 0, iterations = 0;
+
+    for (const std::string& seed : sse_seeds()) {
+        std::string input = seed;
+        for (int round = 0; round < 100; ++round) {
+            SseSink sink;
+            SseParser parser(sink);
+            // Two arbitrary halves, so field names and line endings straddle.
+            const size_t cut = input.empty() ? 0 : rng() % (input.size() + 1);
+            auto r1 = parser.feed(reinterpret_cast<const uint8_t*>(input.data()), cut);
+            if (r1.has_value()) {
+                parser.feed(reinterpret_cast<const uint8_t*>(input.data() + cut),
+                            input.size() - cut);
+            }
+            parser.feed_eof();
+            events += sink.events;
+            ++iterations;
+
+            input = mutate(input, rng);
+            if (input.size() > 2048) input.resize(2048);
+        }
+    }
+
+    CHECK(iterations == 10 * 100);
+    CHECK(events > 0);   // the seeds dispatch events; mutations must not hide that
+}
+
+TEST_CASE("WebSocket frame decoder survives mutated input", "[fuzz][websocket]") {
+    // Task book 13.6: frame codec entry point. Server frames are unmasked; the
+    // decoder must reject a masked frame, a reserved opcode, a fragmented
+    // control frame and a truncated payload without crashing or hanging.
+    std::mt19937 rng(0xF00D5EEDu);
+    size_t frames = 0, failed = 0, iterations = 0;
+
+    for (std::vector<uint8_t> seed : ws_frame_seeds()) {
+        for (int round = 0; round < 100; ++round) {
+            WsFuzzSink sink;
+            WsFrameDecoder decoder(sink);
+            const size_t cut = seed.empty() ? 0 : rng() % (seed.size() + 1);
+            auto r1 = decoder.feed(seed.data(), cut);
+            if (r1.has_value()) {
+                decoder.feed(seed.data() + cut, seed.size() - cut);
+            }
+            frames += sink.controls + sink.messages;
+            if (decoder.is_failed()) ++failed;
+            ++iterations;
+
+            std::string as_string(seed.begin(), seed.end());
+            as_string = mutate(as_string, rng);
+            if (as_string.size() > 2048) as_string.resize(2048);
+            seed.assign(as_string.begin(), as_string.end());
+        }
+    }
+
+    CHECK(iterations == 9 * 100);
+    CHECK(failed > 0);   // the illegal seeds must reach an error branch
+    CHECK(frames > 0);
+}
+
+#if MEGOHTTP_HAS_WEBSOCKET_DEFLATE
+TEST_CASE("permessage-deflate extension parser survives mutated input",
+          "[fuzz][websocket][deflate]") {
+    // The client and the test server both parse the extension list through
+    // parse_deflate_offer(), so this entry point covers the production
+    // negotiation parser on both sides (task book 13.6 / 13.10).
+    std::mt19937 rng(0x0FFEAB1Eu);
+    size_t accepted = 0, rejected = 0;
+
+    std::vector<std::string> seeds = {
+        "permessage-deflate",
+        "permessage-deflate; client_max_window_bits=9",
+        "permessage-deflate; server_max_window_bits=15; client_no_context_takeover",
+        "permessage-deflate; server_max_window_bits=20",
+        " permessage-deflate ; client_max_window_bits = \"8\" ",
+        "permessage-deflate; permessage-deflate",
+        "permessage-deflate; unknown=1",
+        "x-webkit-deflate-frame",
+        "",
+    };
+
+    for (std::string input : seeds) {
+        for (int round = 0; round < 100; ++round) {
+            Headers h;
+            h.set("sec-websocket-extensions", string_view(input.data(), input.size()));
+            auto parsed = parse_deflate_offer(h);
+            if (parsed) ++accepted; else ++rejected;
+
+            input = mutate(input, rng);
+            if (input.size() > 512) input.resize(512);
+        }
+    }
+
+    CHECK(accepted > 0);
+    CHECK(rejected > 0);
+    CHECK(accepted + rejected == 9 * 100);
+}
+
+TEST_CASE("permessage-deflate decompressor survives mutated payloads",
+          "[fuzz][websocket][deflate]") {
+    // A compressed-message fuzz entry point with an absolute output cap, so a
+    // mutated stream that inflates into a bomb hits the cap instead of this
+    // process (task book 13.6: "压缩消息 fuzz 必须设置输入、输出、处理步数或执行时间上限").
+    std::mt19937 rng(0xDEF1A7E5u);
+    size_t accepted = 0, rejected = 0;
+
+    DeflateNegotiated params;
+    params.enabled = true;
+    params.server_window_bits = 15;
+    params.client_window_bits = 15;
+
+    std::vector<std::vector<uint8_t>> seeds;
+    {
+        DeflateCompressor compressor(params);
+        const std::vector<uint8_t> plain = {'h', 'e', 'l', 'l', 'o', ' ', 'w', 's'};
+        seeds.push_back(compressor.compress(plain));
+    }
+    seeds.push_back({});
+    seeds.push_back({0x00});
+    seeds.push_back({0xFF, 0xFF, 0xFF, 0xFF});
+    seeds.push_back({0x00, 0x00, 0xFF, 0xFF});
+
+    const size_t kMaxOutput = 64 * 1024;
+    for (std::vector<uint8_t> seed : seeds) {
+        for (int round = 0; round < 100; ++round) {
+            DeflateNegotiated p = params;
+            DeflateDecompressor decompressor(p);
+            auto r = decompressor.decompress(seed, kMaxOutput);
+            if (r) {
+                ++accepted;
+                CHECK(r.value().size() <= kMaxOutput);
+            } else {
+                ++rejected;
+            }
+
+            std::string as_string(seed.begin(), seed.end());
+            as_string = mutate(as_string, rng);
+            if (as_string.size() > 1024) as_string.resize(1024);
+            seed.assign(as_string.begin(), as_string.end());
+        }
+    }
+
+    CHECK(accepted > 0);
+    CHECK(rejected > 0);
+}
+#endif // MEGOHTTP_HAS_WEBSOCKET_DEFLATE
 
 TEST_CASE("all parsers tolerate random bytes", "[fuzz][random]") {
     // Pure random input: no seed message, so the parsers see nothing they were

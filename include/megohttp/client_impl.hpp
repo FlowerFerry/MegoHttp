@@ -453,10 +453,28 @@ namespace megohttp {
                     pc.key = pool_key;
                     pooled_stream.reset();
                     pool->put(std::move(pc), pooled_clean);
+                    // Ownership of the connection moved to the pool: drop the
+                    // state's alias so a later reset cannot close a live lease.
+                    stream.reset();
+                    tls_stream.reset();
                 } else if (pooled_stream) {
                     // Pool went away (Client shutting down): close it ourselves.
                     pooled_stream->async_close(nullptr);
                     pooled_stream.reset();
+                    stream.reset();
+                    tls_stream.reset();
+                } else if (stream) {
+                    // No pool: this request owns the transport. Cancellation,
+                    // timeout and failure all terminate through finish(), which
+                    // never goes through Exchange::fail(); without this close the
+                    // socket (and a proxy CONNECT tunnel under it) stays open
+                    // until every outstanding read callback lets the Exchange
+                    // die -- an idle tunnel read never completes, so the
+                    // connection leaked until Client::shutdown() (task book 9.3:
+                    // "cancel or close must terminate the whole chain").
+                    stream->async_close(nullptr);
+                    stream.reset();
+                    tls_stream.reset();
                 }
 
                 auto cb = std::move(on_complete);
@@ -3014,8 +3032,6 @@ namespace megohttp {
             // what stops a proxy from buying a fresh budget at each sub-step.
             arm_connect_stage(st);
 
-            std::weak_ptr<detail::RequestState> weak = st;
-
             // With a proxy in play the TCP connection goes to the PROXY. The
             // target name is handed over later (CONNECT / SOCKS5) and, in the
             // SOCKS5 remote-DNS mode, is never resolved locally at all -- which
@@ -3040,7 +3056,9 @@ namespace megohttp {
             // it; a name has to be resolved here, before the proxy hop, and the
             // result is stashed in proxy_target_addr for the handshake to use.
             const Url& target_url = *st->request.parsed_url();
-            if (via_proxy && st->proxy.type == ProxyType::Socks5 && !remote_dns) {
+            const bool socks5_local_dns =
+                via_proxy && st->proxy.type == ProxyType::Socks5 && !remote_dns;
+            if (socks5_local_dns) {
                 if (target_url.is_ip_literal) {
                     // The literal is already an address: take its bytes directly
                     // rather than sending the URL's text form, which the wire
@@ -3048,17 +3066,9 @@ namespace megohttp {
                     const AddressList lits = parse_ip_literal(to_view(target_url.host),
                                                               target_url.port);
                     if (!lits.empty()) st->proxy_target_addr = lits.front().bytes;
-                } else {
-                    // socks5 (local DNS) with a NAME target needs a local
-                    // resolution whose result the tunnel command carries. That
-                    // path is not implemented, so it is refused explicitly rather
-                    // than sending a tunnel command with an empty address.
-                    // socks5h is the supported way to use a name target.
-                    st->finish(Error{ErrorCode::NotImplemented, ErrorPhase::ProxyConnectTunnel,
-                                     string("SOCKS5 local DNS requires an IP literal target; "
-                                            "use socks5h for name targets")});
-                    return;
                 }
+                // A named target is resolved below, before the proxy hop: the
+                // CONNECT command has to carry an address in this mode.
             }
 
             // DNS timeout: covers ONLY the resolve stage, as a sub-deadline of
@@ -3069,6 +3079,10 @@ namespace megohttp {
             // it must report TimeoutResolve -- a resolver that never answers is a
             // different failure from a TCP connect that never completes, and the
             // caller may want to retry the two differently.
+            //
+            // Armed BEFORE any lookup: SOCKS5 local-DNS mode may resolve two
+            // names (the target, then the proxy) and both stay inside this one
+            // budget. The final lookup's callback cancels it.
             if (st->options.dns_timeout != Duration::zero()) {
                 std::weak_ptr<detail::RequestState> tw = st;
                 st->dns_timer = st->executor->schedule_after(st->options.dns_timeout, [tw] {
@@ -3076,8 +3090,8 @@ namespace megohttp {
                     if (!s || s->finished.load()) return;
                     s->dns_cancel.cancel();
                     s->finish(Error{ErrorCode::TimeoutResolve,
-                                    s->proxy.is_set() ? ErrorPhase::ProxyResolve
-                                                      : ErrorPhase::Resolve,
+                                    s->phase == detail::RequestPhase::ProxyResolve
+                                        ? ErrorPhase::ProxyResolve : ErrorPhase::Resolve,
                                     string("DNS resolution timed out")});
                 });
             }
@@ -3086,6 +3100,23 @@ namespace megohttp {
             // a request served out of the pool never reaches that function and has
             // no connect work to bound (S5.8-01).
 
+            if (socks5_local_dns && !target_url.is_ip_literal) {
+                // The CONNECT command must carry the target's address, so the
+                // name is resolved locally first (task book 10.1 / 5.4.5).
+                resolve_socks5_target(st, std::move(head));
+                return;
+            }
+            resolve_proxy_and_race(st, host, port, std::move(head));
+        }
+
+        // Resolves the destination of the TCP hop (the proxy, or the target when
+        // there is no proxy), races the returned addresses and continues with the
+        // proxy / TLS / exchange stages. Split out of start_connect so the SOCKS5
+        // local-DNS path can resolve the target name first and then enter exactly
+        // this code instead of duplicating the race setup.
+        static void resolve_proxy_and_race(const std::shared_ptr<detail::RequestState>& st,
+                                           const string& host, uint16_t port, string head) {
+            std::weak_ptr<detail::RequestState> weak = st;
             auto dns_handle = st->resolver->resolve(host, port, [weak, head = std::move(head)](
                                            Result<AddressList> resolved) mutable {
                 auto s = weak.lock();
@@ -3135,6 +3166,34 @@ namespace megohttp {
                     });
             });
             st->dns_cancel = dns_handle;
+        }
+
+        // SOCKS5 local-DNS mode sends the target ADDRESS in the CONNECT command,
+        // so a named target has to be resolved locally before the proxy hop. The
+        // proxy name is resolved afterwards inside resolve_proxy_and_race(); both
+        // lookups share the dns_timeout armed by start_connect().
+        static void resolve_socks5_target(const std::shared_ptr<detail::RequestState>& st,
+                                          string head) {
+            const Url& target = *st->request.parsed_url();
+            st->phase = detail::RequestPhase::Resolve;
+            std::weak_ptr<detail::RequestState> weak = st;
+            auto handle = st->resolver->resolve(target.host, target.port,
+                [weak, head = std::move(head)](Result<AddressList> resolved) mutable {
+                    auto s = weak.lock();
+                    if (!s || s->finished.load()) return;
+                    if (!resolved) { s->fail(resolved.error()); return; }
+                    if (resolved.value().empty()) {
+                        s->finish(Error{ErrorCode::DnsNoData, ErrorPhase::Resolve,
+                                        string("resolver returned no address for the SOCKS5 target")});
+                        return;
+                    }
+                    s->proxy_target_addr = resolved.value().front().bytes;
+                    // The last assignment of dns_cancel wins; a resolver that
+                    // answered inline leaves a completed handle here, and the
+                    // proxy lookup's real handle is installed by the callee.
+                    resolve_proxy_and_race(s, s->proxy.host, s->proxy.port, std::move(head));
+                });
+            st->dns_cancel = handle;
         }
 
         // -------------------------------------------------------------------
@@ -3395,10 +3454,14 @@ namespace megohttp {
             // in both modes.
             const bool send_name = !is_literal && st->proxy.socks5_remote_dns;
 
-            if (!is_literal && !send_name) {
-                // Local-DNS mode needs a resolved address, which this stage does
-                // not have. begin() resolves the target first in that mode, so
-                // reaching here means the mode was configured inconsistently.
+            // A local-DNS CONNECT needs a resolved address; the target name was
+            // resolved before the proxy hop (start_connect -> resolve_socks5_target).
+            // Reaching here with an empty address means the mode was configured
+            // inconsistently, or the resolution result never made it into
+            // proxy_target_addr.
+            if (!is_literal && !send_name && st->proxy_target_addr.empty()) {
+                // Local-DNS mode needs a resolved address that this stage does
+                // not produce.
                 done(Error{ErrorCode::Socks5HandshakeFailed,
                            ErrorPhase::ProxyConnectTunnel,
                            string("SOCKS5 local-DNS mode needs a resolved target address")});

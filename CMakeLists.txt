@@ -28,7 +28,7 @@ option(MGHTTP_ENABLE_GZIP "Enable gzip content encoding" ON)
 option(MGHTTP_ENABLE_BROTLI "Enable Brotli content encoding" ON)
 option(MGHTTP_ENABLE_SSE "Enable SSE support" ON)
 option(MGHTTP_ENABLE_WEBSOCKET "Enable WebSocket support" ON)
-option(MGHTTP_ENABLE_WEBSOCKET_DEFLATE "Enable WebSocket permessage-deflate" ON)
+option(MGHTTP_ENABLE_WEBSOCKET_DEFLATE "Enable WebSocket permessage-deflate" ${MGHTTP_ENABLE_WEBSOCKET})
 option(MGHTTP_ENABLE_DOT "Enable DNS over TLS" ON)
 option(MGHTTP_ENABLE_DOH "Enable DNS over HTTPS" ON)
 

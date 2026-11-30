@@ -77,9 +77,12 @@ in [`LICENSE`](LICENSE). The dependencies in the table above are not
 vendored into the repository and each keeps its own licence — check the tree you
 fetch for the exact terms.
 
-All verification evidence is from **Windows + MSVC 2022 x64** (Ninja and the
-Visual Studio generator; the local OpenSSL is 1.1.1g). Other platforms keep a
-build path by design but have not been exercised on this host.
+Functional evidence on this host is from **Windows + MSVC 2022 x64** (Ninja and
+the Visual Studio generator; the local build links OpenSSL 1.1.1g). CI also
+covers Linux (GCC/Clang, x64/x86/aarch64/armv7) and macOS arm64 builds with a
+subset of the runtime suites, plus Android/iOS cross-compilation. A successful
+cross-compile is not a device run; device testing still has to be done
+separately.
 
 ## Build
 
@@ -367,7 +370,7 @@ must use the same set of configuration macros.**
 | `MGHTTP_USE_UVW` | ON | C++ wrapper on top of the libuv backend only |
 | `MGHTTP_ENABLE_GZIP` / `MGHTTP_ENABLE_BROTLI` | ON | not defined when the library is missing, so nothing is advertised that cannot be decoded |
 | `MGHTTP_ENABLE_SSE` / `MGHTTP_ENABLE_WEBSOCKET` | ON | |
-| `MGHTTP_ENABLE_WEBSOCKET_DEFLATE` | ON | needs zlib; an explicit ON with WebSocket disabled is a compile error; the runtime switch is still off by default |
+| `MGHTTP_ENABLE_WEBSOCKET_DEFLATE` | follows `MGHTTP_ENABLE_WEBSOCKET` (ON by default) | needs zlib; an explicit ON with WebSocket disabled is a compile error; the runtime switch is still off by default |
 | `MGHTTP_ENABLE_DOT` / `MGHTTP_ENABLE_DOH` | ON | require TLS; combining either with `TLS_NONE` is a compile-time error |
 | `MGHTTP_ENABLE_COROUTINES` | ON under C++20 | explicitly enabling it in a C++17 build is a configuration error, never a silent downgrade |
 | `MGHTTP_BUILD_TESTS` / `MGHTTP_BUILD_EXAMPLES` | ON | |

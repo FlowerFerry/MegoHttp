@@ -539,6 +539,44 @@ TEST_CASE("a SOCKS5 proxy with remote DNS hands over the name",
     CHECK(recording_contains(proxy, "proxy.test"));
 }
 
+TEST_CASE("a SOCKS5 proxy with local DNS sends the resolved target address",
+          "[proxy][client][socks5]") {
+    OriginServer origin;
+    REQUIRE(origin.start());
+    ProxyServer proxy;
+    REQUIRE(proxy.start("socks5"));
+
+    // Local-DNS mode: the CONNECT command carries an ADDRESS, so the client has
+    // to resolve the target name itself (task book 10.1 / 5.4.5). The resolver
+    // answers with 127.0.0.1 and counts the lookup, which is exactly the local
+    // resolution this mode is defined by.
+    auto counting = std::make_shared<CountingResolver>();
+    counting->address = string("127.0.0.1");
+
+    ClientOptions o;
+    o.proxy.proxy.type = ProxyType::Socks5;
+    o.proxy.proxy.host = string("127.0.0.1");
+    o.proxy.proxy.port = proxy.port();
+    o.proxy.proxy.socks5_remote_dns = false;
+    o.resolver = counting;
+
+    Client c(o);
+    const std::string s = "http://proxy.test:" + std::to_string(origin.port()) + "/local";
+    auto r = c.request_sync(Request(Method::Get, to_string(s.c_str(), s.size())));
+    INFO("socks5-local-dns error=" << (r ? 0 : static_cast<int>(r.error().code()))
+         << " phase=" << (r ? 0 : static_cast<int>(r.error().phase())));
+    REQUIRE(r);
+    CHECK(r.value().head().status_code == 200);
+
+    // The name must have reached the LOCAL resolver: that lookup is what puts an
+    // address into the tunnel command.
+    CHECK(counting->target_lookups() >= 1);
+
+    // And the proxy must have received an address, never the name.
+    CHECK(recording_contains(proxy, "\"atyp\": \"ipv4\""));
+    CHECK(proxy.recording().find("proxy.test") == std::string::npos);
+}
+
 TEST_CASE("a SOCKS5 proxy that rejects the credentials fails with Socks5AuthFailed",
           "[proxy][client][socks5]") {
     OriginServer origin;
@@ -1282,6 +1320,12 @@ TEST_CASE("cancelling a multipart stream through the tunnel ends in Cancelled",
     CHECK(done.load());
     CHECK(static_cast<ErrorCode>(code.load()) == ErrorCode::Cancelled);
     CHECK(sink->completions.load() == 0);   // cancelling is never a success
+
+    // Task book 9.3: cancel must terminate the WHOLE chain, not just the
+    // callback. The proxy records "connect_closed" once both relay directions
+    // see EOF; without an explicit close on the terminal path the idle tunnel
+    // read never completed and the socket stayed open until Client::shutdown().
+    CHECK(recording_contains(proxy, "\"kind\": \"connect_closed\"", 5000));
 }
 
 TEST_CASE("a truncated multipart body through the tunnel reports MultipartTruncated",
