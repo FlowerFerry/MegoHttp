@@ -30,6 +30,22 @@ namespace megohttp {
             constexpr bool operator[](unsigned char c) const noexcept { return v[c]; }
         };
 
+        // RFC 7230 section 3.2.2: a field may be split over several header
+        // lines, and the combined value is the comma-joined list. A reader that
+        // looks at get() alone (the first line) sees an incomplete value, which
+        // is exactly how a second Sec-WebSocket-Extensions line can hide a
+        // duplicate negotiation or a parameter the caller forbade.
+        inline string joined_field_value(const Headers& headers, string_view name) {
+            string_builder b;
+            bool first = true;
+            for (const string_view v : headers.get_all(name)) {
+                if (!first) sb_append(b, ", ");
+                sb_append(b, v);
+                first = false;
+            }
+            return sb_release(b);
+        }
+
     } // namespace detail
 
     inline bool is_valid_header_name(string_view name) noexcept {

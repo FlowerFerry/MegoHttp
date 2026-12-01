@@ -622,7 +622,12 @@ TEST_CASE("permessage-deflate response: RFC 7692 acceptance rules",
         CHECK(!r.error.empty());
     }
 
-    SECTION("client_max_window_bits is accepted when it was offered, up to the offer") {
+    SECTION("client_max_window_bits larger than the offer is legal: the offer is a hint") {
+        // RFC 7692 7.1.2.2: a value on the offer is a hint, not a ceiling on
+        // the server's answer. The server may return a larger legal value, or
+        // none at all; the client keeps the promise it made in the offer and
+        // compresses with the smaller window, so the effective value is the
+        // lower of the two.
         DeflateOptions o;
         o.client_max_window_bits = 12;
 
@@ -631,9 +636,57 @@ TEST_CASE("permessage-deflate response: RFC 7692 acceptance rules",
         REQUIRE(ok.status == DeflateResponse::Status::Accepted);
         CHECK(ok.agreed.client_window_bits == 10);
 
-        auto too_big = parse_deflate_response(
-            headers_with("permessage-deflate; client_max_window_bits=13"), o);
-        REQUIRE(too_big.status == DeflateResponse::Status::Malformed);
+        auto bigger = parse_deflate_response(
+            headers_with("permessage-deflate; client_max_window_bits=15"), o);
+        REQUIRE(bigger.status == DeflateResponse::Status::Accepted);
+        CHECK(bigger.client_max_window_bits_present);
+        CHECK(bigger.agreed.client_window_bits == 12);
+
+        auto absent = parse_deflate_response(headers_with("permessage-deflate"), o);
+        REQUIRE(absent.status == DeflateResponse::Status::Accepted);
+        CHECK(absent.agreed.client_window_bits == 12);
+    }
+
+    SECTION("server_max_window_bits must be echoed when the offer carried it") {
+        // RFC 7692 7.1.2.1: the only way to accept an offer that carries
+        // server_max_window_bits is to return the parameter with the same or a
+        // smaller value. A bare accept therefore means a 32 KiB window, which
+        // this client never offered and cannot decompress.
+        DeflateOptions o;
+        o.server_max_window_bits = 10;
+
+        auto bare = parse_deflate_response(headers_with("permessage-deflate"), o);
+        REQUIRE(bare.status == DeflateResponse::Status::Malformed);
+        CHECK(!bare.error.empty());
+
+        auto same = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=10"), o);
+        REQUIRE(same.status == DeflateResponse::Status::Accepted);
+        CHECK(same.agreed.server_window_bits == 10);
+
+        auto smaller = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=9"), o);
+        REQUIRE(smaller.status == DeflateResponse::Status::Accepted);
+        CHECK(smaller.agreed.server_window_bits == 9);
+    }
+
+    SECTION("repeated response header lines are validated as one combined list") {
+        // RFC 7230 3.2.2: a field repeated on several lines is equivalent to
+        // the comma-joined list, so reading only the first line would miss a
+        // second negotiation of the same extension.
+        Headers twice_same;
+        twice_same.add("Sec-WebSocket-Extensions", "permessage-deflate");
+        twice_same.add("Sec-WebSocket-Extensions", "permessage-deflate");
+        auto dup = parse_deflate_response(twice_same, offer);
+        REQUIRE(dup.status == DeflateResponse::Status::Malformed);
+
+        Headers twice_params;
+        twice_params.add("Sec-WebSocket-Extensions",
+                         "permessage-deflate; server_max_window_bits=10");
+        twice_params.add("Sec-WebSocket-Extensions",
+                         "permessage-deflate; server_max_window_bits=12");
+        auto both = parse_deflate_response(twice_params, offer);
+        REQUIRE(both.status == DeflateResponse::Status::Malformed);
     }
 
     SECTION("window bits outside 8..15, or with a leading zero, are invalid") {
@@ -846,5 +899,16 @@ TEST_CASE("permessage-deflate local configuration is rejected before the handsha
         // The decompressor handles window bits 8; only the compressor cannot.
         o.server_max_window_bits = 8;
         REQUIRE(validate_deflate_local_config(o, c));
+    }
+
+    SECTION("forbidding server_max_window_bits while offering it is a local error") {
+        // RFC 7692 7.1.2.1: accepting such an offer requires returning the
+        // parameter, so "offer it, then forbid the echo" can never be
+        // satisfied. Refusing it here keeps the fatal outcome at start() time.
+        o.server_max_window_bits = 10;
+        c.forbid_server_max_window_bits = true;
+        auto v = validate_deflate_local_config(o, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionUnsupportedLocalConfig);
     }
 }

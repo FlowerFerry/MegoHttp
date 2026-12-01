@@ -347,11 +347,22 @@ A server that declines the extension is not a failure: the session continues
 uncompressed. A server that accepts it but violates the range or a hard
 constraint fails the handshake with `WsCompressionNegotiationFailed` (never
 silently downgraded). A self-contradictory local policy — `min > max`, a bound
-outside 8..15, `require_*_takeover` with `forbid_*_takeover`, or a 256-byte
-window for the send direction (zlib promotes it to 512) — is refused before the
-offer is written, with `WsCompressionUnsupportedLocalConfig`.
+outside 8..15, `require_*_takeover` with `forbid_*_takeover`, a 256-byte window
+for the send direction (zlib promotes it to 512), or `forbid_server_max_window_bits`
+while the offer itself carries it — is refused before the offer is written, with
+`WsCompressionUnsupportedLocalConfig`.
 `parse_deflate_response()` and `validate_deflate_constraints()` expose the same
 checks for code that does its own negotiation.
+
+The two window parameters are not symmetric (RFC 7692 7.1.2.1 vs 7.1.2.2).
+`server_max_window_bits` in the offer is a limit: a server can only accept by
+answering with the same or a smaller value, so a bare `permessage-deflate`
+reply is refused rather than treated as window 15. `client_max_window_bits` is
+a hint: the server may answer with a larger legal value or omit it, and the
+client then compresses with the value it offered, so
+`negotiated_deflate().client_window_bits` is the lower of the two. Repeated
+`Sec-WebSocket-Extensions` header lines are combined before validation, so a
+duplicate acceptance or a forbidden parameter cannot hide on a second line.
 
 WebSocket incremental receive (once set, `on_message` is not called; returning
 false from `data` requests a pause):

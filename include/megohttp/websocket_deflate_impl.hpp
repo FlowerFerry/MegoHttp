@@ -73,10 +73,14 @@ namespace megohttp {
     // -----------------------------------------------------------------------
 
     inline std::optional<DeflateOptions> parse_deflate_offer(const Headers& headers) {
-        const auto hdr = headers.get("sec-websocket-extensions");
-        if (!hdr) return std::nullopt;
+        // RFC 7230 section 3.2.2: several field lines are one comma-joined
+        // list, so a later line can carry the extension or its parameters.
+        const string joined =
+            detail::joined_field_value(headers, "sec-websocket-extensions");
+        if (joined.empty()) return std::nullopt;
 
-        for (const string_view ext : websocket_deflate_detail::split_commas(*hdr)) {
+        for (const string_view ext :
+             websocket_deflate_detail::split_commas(to_view(joined))) {
             const size_t semi = ext.find(';');
             const string_view name = websocket_deflate_detail::trim(
                 semi == string_view::npos ? ext : ext.substr(0, semi));
@@ -137,13 +141,19 @@ namespace megohttp {
         using namespace websocket_deflate_detail;
 
         DeflateResponse out;
-        const auto hdr = headers.get("sec-websocket-extensions");
-        if (!hdr || hdr->empty()) return out;   // NotPresent: continue uncompressed
+        // RFC 7230 section 3.2.2: repeated field lines are one comma-joined
+        // list. Reading only the first line would miss a second acceptance of
+        // the extension, or a parameter on a later line that breaks the rules
+        // below.
+        const string joined =
+            detail::joined_field_value(headers, "sec-websocket-extensions");
+        if (joined.empty()) return out;   // NotPresent: continue uncompressed
+        const string_view field = to_view(joined);
 
         // RFC 6455 section 9.1: the server must not accept the same extension
         // twice, and a client cannot tell which configuration would be in
         // effect, so two entries are a failure rather than "take the first".
-        const std::vector<string_view> entries = split_commas(*hdr);
+        const std::vector<string_view> entries = split_commas(field);
         string_view entry;
         int found = 0;
         for (const string_view e : entries) {
@@ -231,9 +241,9 @@ namespace megohttp {
                     return malformed("client_max_window_bits is not an integer in 8..15 "
                                      "without leading zeroes");
                 }
-                if (v > offer.client_max_window_bits) {
-                    return malformed("client_max_window_bits is larger than the value offered");
-                }
+                // RFC 7692 7.1.2.2: the value on the offer is only a hint, so
+                // a larger legal value in the response is not an error; the
+                // clamp to what we promised happens after the loop.
                 // zlib silently promotes a raw-deflate window of 8 to 9
                 // (deflate.c: "until 256-byte window bug fixed"), so a
                 // compressor cannot honour a negotiated 256-byte window. Using
@@ -267,6 +277,24 @@ namespace megohttp {
                 return malformed("the response contains an extension parameter not defined "
                                  "for permessage-deflate");
             }
+        }
+
+        // RFC 7692 7.1.2.1: an offer that carries server_max_window_bits can
+        // only be accepted by returning it with the same or a smaller value.
+        // Omission therefore claims the 15-bit default, which is wider than
+        // what was offered and cannot be decompressed by this client.
+        if (deflate_offer_has_server_max_window_bits(offer) && !seen_server_bits) {
+            return malformed("the offer carried server_max_window_bits but the response "
+                             "does not return it");
+        }
+
+        // RFC 7692 7.1.2.2: when the answer names a larger window (or none at
+        // all) the client keeps the promise made in the offer, so the window it
+        // actually uses is the smaller of the two. `client_window_bits` is that
+        // effective value, which is what the compressor is built from.
+        if (deflate_offer_has_client_max_window_bits(offer) &&
+            client_bits > offer.client_max_window_bits) {
+            client_bits = offer.client_max_window_bits;
         }
 
         out.status = DeflateResponse::Status::Accepted;
@@ -395,6 +423,15 @@ namespace megohttp {
             constraints.forbid_server_no_context_takeover) {
             return bad(string("permessage-deflate: require_server_no_context_takeover and "
                               "forbid_server_no_context_takeover contradict each other"));
+        }
+        // RFC 7692 7.1.2.1: accepting an offer that carries
+        // server_max_window_bits REQUIRES echoing the parameter, so forbidding
+        // the echo can never be satisfied. Say so at start() instead of at the
+        // handshake.
+        if (constraints.forbid_server_max_window_bits &&
+            deflate_offer_has_server_max_window_bits(options)) {
+            return bad(string("permessage-deflate: forbid_server_max_window_bits contradicts "
+                              "an offer that carries server_max_window_bits"));
         }
         return VoidResult{};
     }

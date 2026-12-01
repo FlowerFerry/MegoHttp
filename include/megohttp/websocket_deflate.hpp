@@ -24,6 +24,20 @@
 namespace megohttp {
 
 // permessage-deflate configuration (RFC 7692)
+//
+// The two window parameters are NOT symmetric (RFC 7692 7.1.2.1 vs 7.1.2.2):
+//   server_max_window_bits  limits the RECEIVE direction. When it is offered
+//                           (8..14) the server can only accept the offer by
+//                           returning the parameter with the same or a smaller
+//                           value; a response that omits it claims the 15-bit
+//                           default and fails the handshake.
+//   client_max_window_bits  is a HINT about the SEND direction. The server may
+//                           answer with a larger legal value or omit it; this
+//                           client still compresses with the offered value, so
+//                           the window actually used is the smaller of the two.
+// 15 expresses "omit the parameter" (the RFC default); 0 means "never offer
+// this parameter at all". See deflate_offer_has_*_window_bits(), which is the
+// single definition of that rule for both the offer builder and the validator.
 struct DeflateOptions {
     bool enabled = false;
     int server_max_window_bits = 15;  // 8-15
@@ -49,7 +63,10 @@ inline bool deflate_offer_has_client_max_window_bits(const DeflateOptions& o) no
 // Negotiated parameters after handshake
 struct DeflateNegotiated {
     bool enabled = false;
-    int server_window_bits = 15;
+    int server_window_bits = 15;  // receive direction, as agreed
+    // Send direction this client actually uses: the lower of the server's
+    // answer and the value hinted in the offer (RFC 7692 7.1.2.2), because the
+    // client promised not to compress with a wider window than it offered.
     int client_window_bits = 15;
     bool server_no_context_takeover = false;
     bool client_no_context_takeover = false;
@@ -152,6 +169,15 @@ std::optional<DeflateOptions> parse_deflate_offer(const Headers& headers);
 //
 // `offer` is the same DeflateOptions used to build the offer; the function
 // derives which parameters were offered exactly as the offer builder does.
+//
+// Every Sec-WebSocket-Extensions field line is combined into one comma-joined
+// list first (RFC 7230 section 3.2.2), so a duplicate acceptance or a forbidden
+// parameter cannot hide on a second line. Two consequences of RFC 7692 follow:
+//   - an offer that carried server_max_window_bits must be echoed (same or
+//     smaller value); omission is Malformed, not a smaller default;
+//   - a client_max_window_bits answer larger than the offer is LEGAL (the offer
+//     value is a hint); DeflateNegotiated::client_window_bits is then clamped
+//     to the offered value, which is what the compressor uses.
 DeflateResponse parse_deflate_response(const Headers& headers,
                                        const DeflateOptions& offer);
 

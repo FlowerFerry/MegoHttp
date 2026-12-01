@@ -440,10 +440,15 @@ namespace megohttp {
         }
 
         // --- extensions: nothing may be accepted that we did not offer ---
-        if (const auto exts = headers.get("sec-websocket-extensions")) {
+        // RFC 7230 section 3.2.2: the field may span several header lines and
+        // the combined value is the comma-joined list. Judging only the first
+        // line would let a later line carry an extension nobody offered.
+        const string ext_field =
+            detail::joined_field_value(headers, "sec-websocket-extensions");
+        if (!ext_field.empty()) {
             std::vector<string> offered = opts_.extensions;
             if (opts_.enable_deflate) offered.push_back(string("permessage-deflate"));
-            if (ws_detail::extensions_unsolicited(offered, *exts)) {
+            if (ws_detail::extensions_unsolicited(offered, to_view(ext_field))) {
                 finish_handshake_failure(); return true;
             }
         }
@@ -462,11 +467,9 @@ namespace megohttp {
         deflate_out_.reset();
         deflate_in_.reset();
         if (opts_.enable_deflate) {
-            Headers ext_only;
-            if (const auto e = headers.get("sec-websocket-extensions")) {
-                ext_only.set("sec-websocket-extensions", *e);
-            }
-            const DeflateResponse resp = parse_deflate_response(ext_only, opts_.deflate);
+            // parse_deflate_response() joins every Sec-WebSocket-Extensions
+            // line itself, so the whole field is validated.
+            const DeflateResponse resp = parse_deflate_response(headers, opts_.deflate);
             if (resp.status == DeflateResponse::Status::Malformed) {
                 finish_handshake_failure(Error{ErrorCode::WsCompressionNegotiationFailed,
                                                ErrorPhase::TargetProtocol, resp.error});

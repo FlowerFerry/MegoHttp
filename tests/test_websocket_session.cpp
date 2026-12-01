@@ -211,6 +211,12 @@ namespace {
         void accept_deflate(std::string response_value = "permessage-deflate") {
             accept_ext_ = std::move(response_value);
         }
+        // Add another Sec-WebSocket-Extensions line. RFC 7230 3.2.2 makes a
+        // repeated field one comma-joined list, so a client that reads only the
+        // first line misses whatever this line carries.
+        void add_extension_header(std::string value) {
+            extra_ext_.push_back(std::move(value));
+        }
 
     private:
         void serve() {
@@ -248,6 +254,9 @@ namespace {
             resp += "\r\n";
             if (!accept_ext_.empty()) {
                 resp += "Sec-WebSocket-Extensions: " + accept_ext_ + "\r\n";
+            }
+            for (const auto& v : extra_ext_) {
+                resp += "Sec-WebSocket-Extensions: " + v + "\r\n";
             }
             resp += "\r\n";
             if (::send(c, resp.data(), static_cast<int>(resp.size()), 0) <= 0) {
@@ -345,6 +354,7 @@ namespace {
         std::vector<uint8_t> greeting_;
         std::string reject_;
         std::string accept_ext_;
+        std::vector<std::string> extra_ext_;
     };
 
     // RAII wiring for one session over a real TCP connection.
@@ -901,6 +911,129 @@ TEST_CASE("ws session accepts the same answer when the constraint admits it",
     REQUIRE(!open_err);
     CHECK(fx.session->negotiated_deflate().enabled);
     CHECK(fx.session->negotiated_deflate().server_window_bits == 15);
+}
+
+TEST_CASE("ws session fails when the answer omits server_max_window_bits it was asked for",
+          "[websocket][session][deflate]") {
+    // RFC 7692 7.1.2.1: an offer carrying server_max_window_bits can only be
+    // accepted by echoing it with the same or a smaller value, so a bare 101
+    // silently means a 32 KiB window this client never offered.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate");
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.deflate.server_max_window_bits = 10;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error& e) { open_err = e; opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    REQUIRE(open_err);
+    CHECK(open_err.code() == ErrorCode::WsCompressionNegotiationFailed);
+    CHECK(!fx.session->negotiated_deflate().enabled);
+}
+
+TEST_CASE("ws session keeps its promised send window when the server answers a larger one",
+          "[websocket][session][deflate]") {
+    // RFC 7692 7.1.2.2: the value on an offer is a hint. The server may answer
+    // with a larger legal value; the client accepts it and compresses with the
+    // smaller window it promised in the offer.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate; client_max_window_bits=15");
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.deflate.client_max_window_bits = 10;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error& e) { open_err = e; opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    REQUIRE(!open_err);
+    CHECK(fx.session->negotiated_deflate().enabled);
+    CHECK(fx.session->negotiated_deflate().client_window_bits == 10);
+}
+
+TEST_CASE("ws session validates every Sec-WebSocket-Extensions header line",
+          "[websocket][session][deflate]") {
+    // RFC 7230 3.2.2: repeated field lines are one comma-joined list, so two
+    // acceptances split across lines are still two acceptances.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate");
+    srv.add_extension_header("permessage-deflate");
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error& e) { open_err = e; opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    REQUIRE(open_err);
+    CHECK(open_err.code() == ErrorCode::WsCompressionNegotiationFailed);
+    CHECK(!fx.session->negotiated_deflate().enabled);
+}
+
+TEST_CASE("ws session rejects an unoffered extension hidden on a second header line",
+          "[websocket][session][deflate]") {
+    // The unsolicited-extension check must judge the whole field value: a
+    // second line carrying an extension the client never offered was invisible
+    // while only the first line was read.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate");
+    srv.add_extension_header("x-unoffered-compression");
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error& e) { open_err = e; opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    REQUIRE(open_err);
+    CHECK(open_err.code() == ErrorCode::WsHandshakeFailed);
+    CHECK(!fx.session->negotiated_deflate().enabled);
 }
 
 TEST_CASE("ws session refuses a self-contradictory deflate policy before sending",
