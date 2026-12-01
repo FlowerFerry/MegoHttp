@@ -358,11 +358,13 @@ The two window parameters are not symmetric (RFC 7692 7.1.2.1 vs 7.1.2.2).
 `server_max_window_bits` in the offer is a limit: a server can only accept by
 answering with the same or a smaller value, so a bare `permessage-deflate`
 reply is refused rather than treated as window 15. `client_max_window_bits` is
-a hint: the server may answer with a larger legal value or omit it, and the
-client then compresses with the value it offered, so
-`negotiated_deflate().client_window_bits` is the lower of the two. Repeated
-`Sec-WebSocket-Extensions` header lines are combined before validation, so a
-duplicate acceptance or a forbidden parameter cannot hide on a second line.
+a hint: the server may answer with a larger legal value or omit it.
+`negotiated_deflate().client_window_bits` keeps the negotiated value (what the
+server answered), `client_window_bits_used` is the smaller window the client
+actually compresses with, and `deflate_constraints` judge the negotiated
+value. A response must carry `Sec-WebSocket-Extensions` at most once (RFC 6455
+11.3.2; a request may repeat it), so two response lines fail the handshake even
+when both entries were offered.
 
 WebSocket incremental receive (once set, `on_message` is not called; returning
 false from `data` requests a pause):

@@ -141,14 +141,19 @@ namespace megohttp {
         using namespace websocket_deflate_detail;
 
         DeflateResponse out;
-        // RFC 7230 section 3.2.2: repeated field lines are one comma-joined
-        // list. Reading only the first line would miss a second acceptance of
-        // the extension, or a parameter on a later line that breaks the rules
-        // below.
-        const string joined =
-            detail::joined_field_value(headers, "sec-websocket-extensions");
-        if (joined.empty()) return out;   // NotPresent: continue uncompressed
-        const string_view field = to_view(joined);
+        // RFC 6455 section 11.3.2: a REQUEST may repeat this field (the lines
+        // form one list) but a RESPONSE MUST NOT carry it more than once. A
+        // second line is therefore a protocol violation, not a list to merge:
+        // it could carry a negotiation the client would silently skip.
+        const std::vector<string_view> fields =
+            headers.get_all("sec-websocket-extensions");
+        if (fields.size() > 1) {
+            out.status = DeflateResponse::Status::Malformed;
+            out.error = string("the response carries Sec-WebSocket-Extensions more than once");
+            return out;
+        }
+        if (fields.empty() || fields.front().empty()) return out;   // NotPresent
+        const string_view field = fields.front();
 
         // RFC 6455 section 9.1: the server must not accept the same extension
         // twice, and a client cannot tell which configuration would be in
@@ -186,23 +191,35 @@ namespace megohttp {
         bool seen_client_nct = false;
 
         size_t pos = entry.find(';');
-        pos = (pos == string_view::npos) ? entry.size() : pos + 1;
-        while (pos < entry.size()) {
-            size_t next = entry.find(';', pos);
-            if (next == string_view::npos) next = entry.size();
-            const string_view param = trim(entry.substr(pos, next - pos));
-            pos = next + 1;
-            if (param.empty()) continue;
+        while (pos != string_view::npos) {
+            const size_t start = pos + 1;
+            const size_t next = entry.find(';', start);
+            const string_view param = trim(entry.substr(
+                start, (next == string_view::npos ? entry.size() : next) - start));
+            // RFC 6455 section 11.3.2 ABNF: every ';' introduces an
+            // extension-param, so an empty one ("permessage-deflate;;" or a
+            // trailing ';') is a syntax error, not something to skip.
+            if (param.empty()) {
+                return malformed("the response contains an empty extension parameter");
+            }
 
             const size_t eq = param.find('=');
             const bool has_value = (eq != string_view::npos);
             const string_view pname =
                 trim(has_value ? param.substr(0, eq) : param);
             string_view pvalue = has_value ? trim(param.substr(eq + 1)) : string_view{};
-            // RFC 6455 extension-param allows token or quoted-string values.
+            // RFC 6455 extension-param allows a token or a quoted-string value,
+            // and requires the value AFTER unescaping to conform to token. Strip
+            // the quotes and resolve quoted-pair escapes before interpreting.
+            string unescaped;
             if (has_value && pvalue.size() >= 2 &&
                 pvalue.front() == '"' && pvalue.back() == '"') {
-                pvalue = pvalue.substr(1, pvalue.size() - 2);
+                unescaped.reserve(pvalue.size() - 2);
+                for (size_t i = 1; i + 1 < pvalue.size(); ++i) {
+                    if (pvalue[i] == '\\' && i + 2 < pvalue.size()) ++i;
+                    unescaped.push_back(pvalue[i]);
+                }
+                pvalue = string_view(unescaped.data(), unescaped.size());
             }
 
             if (ieq(pname, "server_max_window_bits")) {
@@ -277,6 +294,7 @@ namespace megohttp {
                 return malformed("the response contains an extension parameter not defined "
                                  "for permessage-deflate");
             }
+            pos = next;
         }
 
         // RFC 7692 7.1.2.1: an offer that carries server_max_window_bits can
@@ -288,19 +306,22 @@ namespace megohttp {
                              "does not return it");
         }
 
-        // RFC 7692 7.1.2.2: when the answer names a larger window (or none at
-        // all) the client keeps the promise made in the offer, so the window it
-        // actually uses is the smaller of the two. `client_window_bits` is that
-        // effective value, which is what the compressor is built from.
+        // RFC 7692 7.1.2.2: a value on the offer is a promise about the SEND
+        // window. The negotiated value stays whatever the server answered (15
+        // when it said nothing); the promise can only lower the window the
+        // compressor uses, so the two are reported separately instead of one
+        // overwriting the other. Constraints judge the negotiated value.
+        int client_bits_used = client_bits;
         if (deflate_offer_has_client_max_window_bits(offer) &&
-            client_bits > offer.client_max_window_bits) {
-            client_bits = offer.client_max_window_bits;
+            client_bits_used > offer.client_max_window_bits) {
+            client_bits_used = offer.client_max_window_bits;
         }
 
         out.status = DeflateResponse::Status::Accepted;
         out.agreed.enabled = true;
         out.agreed.server_window_bits = server_bits;
         out.agreed.client_window_bits = client_bits;
+        out.agreed.client_window_bits_used = client_bits_used;
         out.agreed.server_no_context_takeover = server_no_context_takeover;
         out.agreed.client_no_context_takeover = client_no_context_takeover;
         out.server_max_window_bits_present = seen_server_bits;
@@ -468,9 +489,14 @@ namespace megohttp {
 
         explicit Impl(const DeflateNegotiated& p) : params(p) {
             // RAW deflate (negative window bits): RFC 7692 forbids the zlib or
-            // gzip wrapper on each message.
+            // gzip wrapper on each message. Compress with the effective window:
+            // never wider than the negotiated one, and never wider than the
+            // value this client promised in the offer.
+            const int bits = params.client_window_bits_used < params.client_window_bits
+                                 ? params.client_window_bits_used
+                                 : params.client_window_bits;
             if (deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
-                             -params.client_window_bits, 8,
+                             -bits, 8,
                              Z_DEFAULT_STRATEGY) == Z_OK) {
                 initialised = true;
             }

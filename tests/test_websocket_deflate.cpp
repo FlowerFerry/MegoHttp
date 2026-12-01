@@ -640,11 +640,15 @@ TEST_CASE("permessage-deflate response: RFC 7692 acceptance rules",
             headers_with("permessage-deflate; client_max_window_bits=15"), o);
         REQUIRE(bigger.status == DeflateResponse::Status::Accepted);
         CHECK(bigger.client_max_window_bits_present);
-        CHECK(bigger.agreed.client_window_bits == 12);
+        // The negotiated value stays what the server answered; the offer only
+        // lowers the window this client compresses with.
+        CHECK(bigger.agreed.client_window_bits == 15);
+        CHECK(bigger.agreed.client_window_bits_used == 12);
 
         auto absent = parse_deflate_response(headers_with("permessage-deflate"), o);
         REQUIRE(absent.status == DeflateResponse::Status::Accepted);
-        CHECK(absent.agreed.client_window_bits == 12);
+        CHECK(absent.agreed.client_window_bits == 15);
+        CHECK(absent.agreed.client_window_bits_used == 12);
     }
 
     SECTION("server_max_window_bits must be echoed when the offer carried it") {
@@ -670,23 +674,58 @@ TEST_CASE("permessage-deflate response: RFC 7692 acceptance rules",
         CHECK(smaller.agreed.server_window_bits == 9);
     }
 
-    SECTION("repeated response header lines are validated as one combined list") {
-        // RFC 7230 3.2.2: a field repeated on several lines is equivalent to
-        // the comma-joined list, so reading only the first line would miss a
-        // second negotiation of the same extension.
+    SECTION("a response may not carry more than one Sec-WebSocket-Extensions line") {
+        // RFC 6455 11.3.2: the field MAY repeat in a request but MUST NOT
+        // appear more than once in a response, so two lines are rejected even
+        // when both are offered extensions.
         Headers twice_same;
         twice_same.add("Sec-WebSocket-Extensions", "permessage-deflate");
         twice_same.add("Sec-WebSocket-Extensions", "permessage-deflate");
         auto dup = parse_deflate_response(twice_same, offer);
         REQUIRE(dup.status == DeflateResponse::Status::Malformed);
 
-        Headers twice_params;
-        twice_params.add("Sec-WebSocket-Extensions",
-                         "permessage-deflate; server_max_window_bits=10");
-        twice_params.add("Sec-WebSocket-Extensions",
-                         "permessage-deflate; server_max_window_bits=12");
-        auto both = parse_deflate_response(twice_params, offer);
+        Headers two_different;
+        two_different.add("Sec-WebSocket-Extensions", "permessage-deflate");
+        two_different.add("Sec-WebSocket-Extensions", "x-other-extension");
+        auto both = parse_deflate_response(two_different, offer);
         REQUIRE(both.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("a request may be split across lines: the offer parser sees one list") {
+        // The same RFC 6455 11.3.2 sentence allows the repetition in a request.
+        Headers req;
+        req.add("Sec-WebSocket-Extensions", "x-other-extension");
+        req.add("Sec-WebSocket-Extensions",
+                "permessage-deflate; server_max_window_bits=10");
+        auto o = parse_deflate_offer(req);
+        REQUIRE(o.has_value());
+        CHECK(o->enabled);
+        CHECK(o->server_max_window_bits == 10);
+    }
+
+    SECTION("an empty extension parameter is a syntax error") {
+        // RFC 6455 11.3.2 ABNF: every ';' introduces an extension-param, so a
+        // trailing or doubled separator is invalid, not something to skip.
+        auto trailing = parse_deflate_response(headers_with("permessage-deflate;"), offer);
+        REQUIRE(trailing.status == DeflateResponse::Status::Malformed);
+
+        auto doubled = parse_deflate_response(headers_with("permessage-deflate;;"), offer);
+        REQUIRE(doubled.status == DeflateResponse::Status::Malformed);
+
+        auto in_middle = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=10;"
+                         "; client_no_context_takeover"),
+            offer);
+        REQUIRE(in_middle.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("a quoted value is unescaped before it is interpreted") {
+        // RFC 6455 11.3.2: after quoted-string unescaping the value must
+        // conform to token. "1\0" is the quoted spelling of 10.
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=\"1\\0\""), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Accepted);
+        CHECK(r.agreed.server_window_bits == 10);
     }
 
     SECTION("window bits outside 8..15, or with a leading zero, are invalid") {
@@ -765,6 +804,24 @@ TEST_CASE("permessage-deflate constraints: acceptable range and hard constraints
         return h;
     };
     const DeflateOptions offer;
+
+    SECTION("the range is applied to the negotiated value, not to the window we use") {
+        // The offer hint (12) only lowers what this client compresses with.
+        // The server answered 15, and 15 is what the acceptable range must
+        // judge; clamping first would let a max of 12 pass silently.
+        DeflateOptions o;
+        o.client_max_window_bits = 12;
+        DeflateConstraints c;
+        c.max_client_window_bits = 12;
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; client_max_window_bits=15"), o);
+        REQUIRE(r.status == DeflateResponse::Status::Accepted);
+        REQUIRE(r.agreed.client_window_bits == 15);
+        REQUIRE(r.agreed.client_window_bits_used == 12);
+        auto v = validate_deflate_constraints(r, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionNegotiationFailed);
+    }
 
     SECTION("a result inside the range passes") {
         DeflateConstraints c;

@@ -440,15 +440,18 @@ namespace megohttp {
         }
 
         // --- extensions: nothing may be accepted that we did not offer ---
-        // RFC 7230 section 3.2.2: the field may span several header lines and
-        // the combined value is the comma-joined list. Judging only the first
-        // line would let a later line carry an extension nobody offered.
-        const string ext_field =
-            detail::joined_field_value(headers, "sec-websocket-extensions");
-        if (!ext_field.empty()) {
+        //
+        // RFC 6455 section 11.3.2: a request MAY repeat this field, but a
+        // RESPONSE must carry it at most once. Reject the repeated form before
+        // any per-extension rule, so a duplicate negotiation cannot be
+        // half-ignored even when both entries were offered.
+        if (headers.get_all("sec-websocket-extensions").size() > 1) {
+            finish_handshake_failure(); return true;
+        }
+        if (const auto exts = headers.get("sec-websocket-extensions")) {
             std::vector<string> offered = opts_.extensions;
             if (opts_.enable_deflate) offered.push_back(string("permessage-deflate"));
-            if (ws_detail::extensions_unsolicited(offered, to_view(ext_field))) {
+            if (ws_detail::extensions_unsolicited(offered, *exts)) {
                 finish_handshake_failure(); return true;
             }
         }

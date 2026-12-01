@@ -972,13 +972,17 @@ TEST_CASE("ws session keeps its promised send window when the server answers a l
 
     REQUIRE(!open_err);
     CHECK(fx.session->negotiated_deflate().enabled);
-    CHECK(fx.session->negotiated_deflate().client_window_bits == 10);
+    // The server's answer is kept as the negotiated value; the offer hint only
+    // lowers the window this client compresses with.
+    CHECK(fx.session->negotiated_deflate().client_window_bits == 15);
+    CHECK(fx.session->negotiated_deflate().client_window_bits_used == 10);
 }
 
-TEST_CASE("ws session validates every Sec-WebSocket-Extensions header line",
+TEST_CASE("ws session rejects a repeated Sec-WebSocket-Extensions header line",
           "[websocket][session][deflate]") {
-    // RFC 7230 3.2.2: repeated field lines are one comma-joined list, so two
-    // acceptances split across lines are still two acceptances.
+    // RFC 6455 11.3.2: the field may repeat in a request but MUST NOT appear
+    // more than once in a response, so two acceptances split across lines are
+    // a handshake failure rather than something to merge.
     sock_init();
     WsEchoServer srv;
     REQUIRE(srv.start());
@@ -1001,20 +1005,22 @@ TEST_CASE("ws session validates every Sec-WebSocket-Extensions header line",
     REQUIRE(wait_until([&] { return opened.load(); }));
 
     REQUIRE(open_err);
-    CHECK(open_err.code() == ErrorCode::WsCompressionNegotiationFailed);
+    // RFC 6455 11.3.2: a repeated response field is a handshake violation, so
+    // the failure is generic rather than a compression-negotiation result.
+    CHECK(open_err.code() == ErrorCode::WsHandshakeFailed);
     CHECK(!fx.session->negotiated_deflate().enabled);
 }
 
-TEST_CASE("ws session rejects an unoffered extension hidden on a second header line",
+TEST_CASE("ws session rejects two extension lines even when both were offered",
           "[websocket][session][deflate]") {
-    // The unsolicited-extension check must judge the whole field value: a
-    // second line carrying an extension the client never offered was invisible
-    // while only the first line was read.
+    // The exact shape RFC 6455 11.3.2 forbids: two response lines, each with an
+    // extension the client offered. The unsolicited-extension check alone would
+    // accept this, so the field-count rule has to fire.
     sock_init();
     WsEchoServer srv;
     REQUIRE(srv.start());
     srv.accept_deflate("permessage-deflate");
-    srv.add_extension_header("x-unoffered-compression");
+    srv.add_extension_header("x-extra-extension");
 
     SessionFixture fx;
     REQUIRE(fx.connect(srv.port()));
@@ -1023,6 +1029,7 @@ TEST_CASE("ws session rejects an unoffered extension hidden on a second header l
     Error open_err;
     WebSocketOptions opts;
     opts.enable_deflate = true;
+    opts.extensions.push_back(string("x-extra-extension"));
 
     fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
     fx.on_loop([&] {

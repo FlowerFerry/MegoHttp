@@ -60,14 +60,19 @@ inline bool deflate_offer_has_client_max_window_bits(const DeflateOptions& o) no
     return o.client_max_window_bits > 0 && o.client_max_window_bits < 15;
 }
 
-// Negotiated parameters after handshake
+// Negotiated parameters after handshake. The send direction carries TWO
+// values: the negotiated one (what the server answered) and the effective one
+// (what this client will use), because RFC 7692 7.1.2.2 lets the answer be
+// larger than the hint in the offer while the client still promised not to
+// exceed the hint. Constraints are checked against the negotiated value.
 struct DeflateNegotiated {
     bool enabled = false;
     int server_window_bits = 15;  // receive direction, as agreed
-    // Send direction this client actually uses: the lower of the server's
-    // answer and the value hinted in the offer (RFC 7692 7.1.2.2), because the
-    // client promised not to compress with a wider window than it offered.
-    int client_window_bits = 15;
+    int client_window_bits = 15;  // send direction, as AGREED by the server
+                                  // (15 when the answer omits the parameter)
+    // Window this client actually compresses with: min(client_window_bits, the
+    // value hinted in the offer). Never larger than client_window_bits.
+    int client_window_bits_used = 15;
     bool server_no_context_takeover = false;
     bool client_no_context_takeover = false;
 };
@@ -170,14 +175,15 @@ std::optional<DeflateOptions> parse_deflate_offer(const Headers& headers);
 // `offer` is the same DeflateOptions used to build the offer; the function
 // derives which parameters were offered exactly as the offer builder does.
 //
-// Every Sec-WebSocket-Extensions field line is combined into one comma-joined
-// list first (RFC 7230 section 3.2.2), so a duplicate acceptance or a forbidden
-// parameter cannot hide on a second line. Two consequences of RFC 7692 follow:
+// RFC 6455 section 11.3.2 allows a REQUEST to repeat this field (the lines form
+// one list) but forbids a RESPONSE from carrying it more than once, so a second
+// response line is Malformed even when both entries were offered. Two
+// consequences of RFC 7692 follow:
 //   - an offer that carried server_max_window_bits must be echoed (same or
 //     smaller value); omission is Malformed, not a smaller default;
 //   - a client_max_window_bits answer larger than the offer is LEGAL (the offer
-//     value is a hint); DeflateNegotiated::client_window_bits is then clamped
-//     to the offered value, which is what the compressor uses.
+//     value is a hint). client_window_bits keeps the negotiated value and
+//     client_window_bits_used reports the smaller window the compressor uses.
 DeflateResponse parse_deflate_response(const Headers& headers,
                                        const DeflateOptions& offer);
 
