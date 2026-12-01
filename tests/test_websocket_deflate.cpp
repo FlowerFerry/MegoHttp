@@ -969,3 +969,32 @@ TEST_CASE("permessage-deflate local configuration is rejected before the handsha
         CHECK(v.error().code() == ErrorCode::WsCompressionUnsupportedLocalConfig);
     }
 }
+
+TEST_CASE("DeflateNegotiated keeps the original aggregate-initialisation order",
+          "[websocket][deflate][compat]") {
+    // Public aggregate: new fields are APPENDED, never inserted. Consumer code
+    // may brace-initialise it positionally with the original five values, and
+    // an inserted field silently shifts everything after it -- a bool landing
+    // in the window field is 1, so deflateInit2 fails and compression is
+    // silently disabled.
+    const DeflateNegotiated legacy{true, 15, 12, true, true};
+    CHECK(legacy.enabled);
+    CHECK(legacy.server_window_bits == 15);
+    CHECK(legacy.client_window_bits == 12);
+    CHECK(legacy.server_no_context_takeover);
+    CHECK(legacy.client_no_context_takeover);
+    CHECK(legacy.client_window_bits_used == 15);   // appended field, default
+
+    // The compressor only comes up when the window fields are real values: on
+    // a failed initialisation compress() returns its input unchanged.
+    DeflateCompressor comp(legacy);
+    std::vector<uint8_t> msg(256);
+    for (size_t i = 0; i < msg.size(); ++i) msg[i] = static_cast<uint8_t>('a' + (i % 26));
+    const std::vector<uint8_t> packed = comp.compress(msg);
+    REQUIRE(packed != msg);
+
+    DeflateDecompressor dec(legacy);
+    const auto round = dec.decompress(packed, msg.size() + 64);
+    REQUIRE(round);
+    CHECK(round.value() == msg);
+}

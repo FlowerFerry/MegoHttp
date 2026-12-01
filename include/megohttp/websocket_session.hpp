@@ -64,13 +64,6 @@ namespace megohttp {
         // rather than silently sending a proposal we cannot honour.
         bool enable_deflate{false};
         DeflateOptions deflate{};
-        // What this client will ACCEPT after the server answers (task book 6.6:
-        // preference, acceptable range and hard constraint are three separate
-        // layers). Default-constructed means "accept any RFC-legal result",
-        // which is what a caller that only expresses preferences expects. A
-        // violation fails the handshake with WsCompressionNegotiationFailed
-        // instead of quietly running with a configuration the caller ruled out.
-        DeflateConstraints deflate_constraints{};
         size_t max_message_size{16 * 1024 * 1024};
         size_t max_frame_size{1 * 1024 * 1024};
         // Total bytes allowed to sit in the send queue (compressed payload +
@@ -85,6 +78,18 @@ namespace megohttp {
         // uses the platform RNG. A reconnect must still generate a NEW key, so
         // this only fixes the bytes, not the "same key every time" behaviour.
         ws_detail::KeyRandomSource client_key_rng;
+
+        // What this client will ACCEPT after the server answers (task book 6.6:
+        // preference, acceptable range and hard constraint are three separate
+        // layers). Default-constructed means "accept any RFC-legal result",
+        // which is what a caller that only expresses preferences expects. A
+        // violation fails the handshake with WsCompressionNegotiationFailed
+        // instead of quietly running with a configuration the caller ruled out.
+        //
+        // APPENDED at the end on purpose: this struct is a public aggregate and
+        // inserting a member in the middle would shift every positional
+        // initialiser after it.
+        DeflateConstraints deflate_constraints{};
     };
 
     class WebSocketSession : public std::enable_shared_from_this<WebSocketSession> {

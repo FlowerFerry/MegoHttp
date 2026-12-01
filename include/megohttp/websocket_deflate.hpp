@@ -65,16 +65,21 @@ inline bool deflate_offer_has_client_max_window_bits(const DeflateOptions& o) no
 // (what this client will use), because RFC 7692 7.1.2.2 lets the answer be
 // larger than the hint in the offer while the client still promised not to
 // exceed the hint. Constraints are checked against the negotiated value.
+//
+// This is a PUBLIC AGGREGATE: callers may brace-initialise it positionally, so
+// a new member is APPENDED at the end and never inserted in the middle. An
+// inserted field shifts every value after it -- a bool landing in a window
+// field is 1, which silently kills the compressor.
 struct DeflateNegotiated {
     bool enabled = false;
     int server_window_bits = 15;  // receive direction, as agreed
     int client_window_bits = 15;  // send direction, as AGREED by the server
                                   // (15 when the answer omits the parameter)
+    bool server_no_context_takeover = false;
+    bool client_no_context_takeover = false;
     // Window this client actually compresses with: min(client_window_bits, the
     // value hinted in the offer). Never larger than client_window_bits.
     int client_window_bits_used = 15;
-    bool server_no_context_takeover = false;
-    bool client_no_context_takeover = false;
 };
 
 // Caller-side acceptance policy for ONE negotiation result (task book 6.6 and
