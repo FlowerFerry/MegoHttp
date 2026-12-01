@@ -1308,6 +1308,84 @@ TEST_CASE("ws session rejects an oversized wire message before the payload arriv
     CHECK(seen.code() == ErrorCode::WsMessageTooLarge);
 }
 
+TEST_CASE("ws session accepts an empty final fragment at the wire message limit",
+          "[websocket][session][r02]") {
+    // A message that exactly fills the wire limit may end with a zero-length
+    // FIN continuation: it adds no bytes, so it cannot push the message over.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+
+    std::vector<uint8_t> greeting;
+    const auto first = server_frame(WsOpcode::Binary, std::string(32, 'x'), false);
+    const auto empty_final = server_frame(WsOpcode::Continuation, std::string(), true);
+    greeting.insert(greeting.end(), first.begin(), first.end());
+    greeting.insert(greeting.end(), empty_final.begin(), empty_final.end());
+    srv.set_greeting(greeting);
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    std::atomic<size_t> got{0};
+    WebSocketOptions opts;
+    opts.max_wire_message_size = 32;   // exactly the first fragment
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_message([&](WsMessageType, const std::vector<uint8_t>& payload) {
+        got.store(payload.size());
+    });
+    fx.session->on_error([&](const Error&) { errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return got.load() != 0; }));
+    CHECK(got.load() == 32);
+    CHECK(!errored.load());
+}
+
+TEST_CASE("ws incremental receive accepts an empty final fragment at the wire limit",
+          "[websocket][session][r02]") {
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+
+    std::vector<uint8_t> greeting;
+    const auto first = server_frame(WsOpcode::Binary, std::string(32, 'y'), false);
+    const auto empty_final = server_frame(WsOpcode::Continuation, std::string(), true);
+    greeting.insert(greeting.end(), first.begin(), first.end());
+    greeting.insert(greeting.end(), empty_final.begin(), empty_final.end());
+    srv.set_greeting(greeting);
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    std::atomic<bool> ended{false};
+    std::atomic<size_t> total{0};
+    WebSocketOptions opts;
+    opts.max_wire_message_size = 32;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->set_incremental_message_callbacks(
+        [](WsMessageType, bool) {},
+        [&](const uint8_t*, size_t n) { total.fetch_add(n); return true; },
+        [&] { ended.store(true); });
+    fx.session->on_error([&](const Error&) { errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return ended.load(); }));
+    CHECK(total.load() == 32);
+    CHECK(!errored.load());
+}
+
 TEST_CASE("ws session refuses to send when max_frame_size cannot carry a frame",
           "[websocket][session][r02]") {
     // 2-byte header + 4-byte mask leave no room: the send must be refused, not

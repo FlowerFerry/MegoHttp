@@ -531,7 +531,10 @@ namespace megohttp {
                                      : (cbs_.wants_incremental_messages()
                                             ? incremental_message_bytes_
                                             : message_.size());
-                    if (already >= limits_.max_message_bytes ||
+                    // already == limit is still legal for a frame that adds
+                    // nothing: a zero-length FIN continuation is a legal
+                    // way to finish a message that exactly fills the limit.
+                    if (already > limits_.max_message_bytes ||
                         len > limits_.max_message_bytes - already) {
                         return fail(ErrorCode::WsMessageTooLarge,
                                     "message exceeded the wire message limit");
