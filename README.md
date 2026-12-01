@@ -381,8 +381,10 @@ default to `0`, which inherits `max_message_size`):
                             compressing
   max_message_size          legacy: inbound decoded bytes, outbound raw bytes
 
-A compressed message may be tiny on the wire and still be refused for its
-decoded size, and the reverse.
+All three limits are inclusive (a frame or message of exactly the limit is
+accepted), and the frame limit covers control frames too. A compressed message
+may be tiny on the wire and still be refused for its decoded size, and the
+reverse.
 
 WebSocket incremental receive (once set, `on_message` is not called; returning
 false from `data` requests a pause):

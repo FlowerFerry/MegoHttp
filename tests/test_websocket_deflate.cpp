@@ -970,6 +970,45 @@ TEST_CASE("permessage-deflate local configuration is rejected before the handsha
     }
 }
 
+TEST_CASE("decompression accepts output exactly at the limit", "[websocket][deflate][boundary]") {
+    // The limit is a maximum, not a strict bound: a message of exactly N bytes
+    // must pass when the cap is N, and only N+1 may fail.
+    DeflateNegotiated params;
+    DeflateCompressor comp(params);
+    std::vector<uint8_t> msg(1024, 'a');
+    const std::vector<uint8_t> wire = comp.compress(msg);
+    REQUIRE(!wire.empty());
+
+    {
+        DeflateDecompressor dec(params);
+        const auto r = dec.decompress(wire, msg.size());
+        REQUIRE(r);
+        CHECK(r.value() == msg);
+    }
+    {
+        DeflateDecompressor dec(params);
+        const auto r = dec.decompress(wire, msg.size() - 1);
+        REQUIRE(!r);
+        CHECK(r.error().code() == ErrorCode::WsCompressionResourceExceeded);
+    }
+    {
+        DeflateDecompressor dec(params);
+        size_t total = 0;
+        const auto r = dec.decompress_streaming(
+            wire, msg.size(), [&](const uint8_t*, size_t n) { total += n; return true; });
+        REQUIRE(r);
+        CHECK(total == msg.size());
+    }
+    {
+        DeflateDecompressor dec(params);
+        size_t total = 0;
+        const auto r = dec.decompress_streaming(
+            wire, msg.size() - 1, [&](const uint8_t*, size_t n) { total += n; return true; });
+        REQUIRE(!r);
+        CHECK(r.error().code() == ErrorCode::WsCompressionResourceExceeded);
+    }
+}
+
 TEST_CASE("DeflateNegotiated keeps the original aggregate-initialisation order",
           "[websocket][deflate][compat]") {
     // Public aggregate: new fields are APPENDED, never inserted. Consumer code

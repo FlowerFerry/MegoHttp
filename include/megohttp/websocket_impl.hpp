@@ -509,11 +509,16 @@ namespace megohttp {
                         return fail(ErrorCode::WsProtocolError,
                                     "a control frame must not be compressed");
                     }
-                } else {
-                    if (limits_.max_frame_bytes > 0 && len > limits_.max_frame_bytes) {
-                        return fail(ErrorCode::WsFrameTooLarge,
-                                    "frame exceeded max_frame_size");
-                    }
+                }
+
+                // The limit counts the whole frame as it arrived: the
+                // header (including any extended length field) plus the
+                // payload. Control frames are frames too -- a ping whose
+                // payload fits can still be an oversized frame.
+                if (limits_.max_frame_bytes > 0 &&
+                    header + len > limits_.max_frame_bytes) {
+                    return fail(ErrorCode::WsFrameTooLarge,
+                                "frame exceeded max_frame_size");
                 }
 
                 if (avail < header + len) return VoidResult{};

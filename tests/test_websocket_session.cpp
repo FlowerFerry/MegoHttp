@@ -1198,6 +1198,43 @@ TEST_CASE("ws session enforces max_decoded_message_size", "[websocket][session][
     CHECK(seen.code() == ErrorCode::WsMessageTooLarge);
 }
 
+TEST_CASE("ws session accepts a decoded message exactly at max_decoded_message_size",
+          "[websocket][session][deflate][r02]") {
+    // The decoded limit is inclusive: a message of exactly N bytes passes when
+    // the cap is N.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate");
+
+    const std::vector<uint8_t> plain(1024, 'c');
+    srv.set_greeting(compressed_server_frame(plain));
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    std::atomic<size_t> got{0};
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.max_decoded_message_size = 1024;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_message([&](WsMessageType, const std::vector<uint8_t>& payload) {
+        got.store(payload.size());
+    });
+    fx.session->on_error([&](const Error&) { errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return got.load() != 0; }));
+    CHECK(got.load() == 1024);
+    CHECK(!errored.load());
+}
+
 TEST_CASE("ws session applies max_decoded_message_size to a compressed message per frame",
           "[websocket][session][deflate][r02]") {
     // Incremental receive has its own decoded counter (rx_total_); a cap on the
@@ -1265,6 +1302,97 @@ TEST_CASE("ws session applies max_decoded_message_size to uncompressed messages"
     REQUIRE(wait_until([&] { return opened.load(); }));
     REQUIRE(wait_until([&] { return errored.load(); }));
     CHECK(seen.code() == ErrorCode::WsMessageTooLarge);
+}
+
+TEST_CASE("ws session counts the frame header in max_frame_size",
+          "[websocket][session][r02]") {
+    // The limit counts the frame as it arrived: 2-byte header + payload. A
+    // 62-byte payload is exactly 64 bytes and must pass; 63 is 65 and must not.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.set_greeting(server_frame(WsOpcode::Binary, std::string(62, 'x')));
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    std::atomic<size_t> got{0};
+    WebSocketOptions opts;
+    opts.max_frame_size = 64;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_message([&](WsMessageType, const std::vector<uint8_t>& payload) {
+        got.store(payload.size());
+    });
+    fx.session->on_error([&](const Error&) { errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return got.load() != 0; }));
+    CHECK(got.load() == 62);
+    CHECK(!errored.load());
+}
+
+TEST_CASE("ws session rejects a frame whose header pushes it over max_frame_size",
+          "[websocket][session][r02]") {
+    // 63-byte payload + 2-byte header = 65 bytes on the wire, over a 64-byte
+    // limit even though the payload alone would fit.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.set_greeting(server_frame(WsOpcode::Binary, std::string(63, 'x')));
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    Error seen;
+    WebSocketOptions opts;
+    opts.max_frame_size = 64;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_error([&](const Error& e) { seen = e; errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return errored.load(); }));
+    CHECK(seen.code() == ErrorCode::WsFrameTooLarge);
+}
+
+TEST_CASE("ws session applies max_frame_size to control frames",
+          "[websocket][session][r02]") {
+    // Control frames are frames too: a ping with a 63-byte payload is 65 bytes
+    // on the wire, over the same limit.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.set_greeting(server_frame(WsOpcode::Ping, std::string(63, 'p')));
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    Error seen;
+    WebSocketOptions opts;
+    opts.max_frame_size = 64;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_error([&](const Error& e) { seen = e; errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return errored.load(); }));
+    CHECK(seen.code() == ErrorCode::WsFrameTooLarge);
 }
 
 TEST_CASE("ws session enforces max_frame_size", "[websocket][session][r02]") {

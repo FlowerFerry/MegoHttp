@@ -710,17 +710,21 @@ namespace megohttp {
         size_t written = 0;
         for (;;) {
             if (written == out.size()) {
-                if (cap != 0 && out.size() >= cap) {
-                    // The cap is reached and inflate still wants to write: this
-                    // is the bomb case, refuse it now.
+                if (cap != 0 && out.size() == cap) {
+                    // Exactly at the cap with a full buffer: one spare byte lets
+                    // a message that ends exactly at the cap finish, while a
+                    // byte produced into it proves the overflow (checked below).
+                    out.resize(cap + 1);
+                } else if (cap != 0 && out.size() > cap) {
                     return Error{ErrorCode::WsCompressionResourceExceeded,
                                  ErrorPhase::Compression,
                                  string("decompressed message exceeded the output limit")};
+                } else {
+                    size_t next = out.size() * 2;
+                    if (next == 0) next = 1024;
+                    if (cap != 0 && next > cap) next = cap;
+                    out.resize(next);
                 }
-                size_t next = out.size() * 2;
-                if (next == 0) next = 1024;
-                if (cap != 0 && next > cap) next = cap;
-                out.resize(next);
             }
             impl_->strm.next_out = out.data() + written;
             impl_->strm.avail_out = static_cast<uInt>(out.size() - written);
@@ -728,6 +732,13 @@ namespace megohttp {
 
             const int rc = inflate(&impl_->strm, Z_SYNC_FLUSH);
             written = out.size() - impl_->strm.avail_out;
+
+            // The probe byte was produced: the message really is over the cap.
+            if (cap != 0 && written > cap) {
+                return Error{ErrorCode::WsCompressionResourceExceeded,
+                             ErrorPhase::Compression,
+                             string("decompressed message exceeded the output limit")};
+            }
 
             if (rc == Z_STREAM_END) break;
             // permessage-deflate never ends the stream: a message ends when the
@@ -779,15 +790,20 @@ namespace megohttp {
         size_t written = 0;
         for (;;) {
             if (written == out.size()) {
-                if (cap != 0 && out.size() >= cap) {
+                if (cap != 0 && out.size() == cap) {
+                    // Exactly at the cap: one spare byte distinguishes "ends at
+                    // the cap" from "overflows it".
+                    out.resize(cap + 1);
+                } else if (cap != 0 && out.size() > cap) {
                     return Error{ErrorCode::WsCompressionResourceExceeded,
                                  ErrorPhase::Compression,
                                  string("decompressed message exceeded the output limit")};
+                } else {
+                    size_t next = out.size() * 2;
+                    if (next == 0) next = 1024;
+                    if (cap != 0 && next > cap) next = cap;
+                    out.resize(next);
                 }
-                size_t next = out.size() * 2;
-                if (next == 0) next = 1024;
-                if (cap != 0 && next > cap) next = cap;
-                out.resize(next);
             }
             impl_->strm.next_out = out.data() + written;
             impl_->strm.avail_out = static_cast<uInt>(out.size() - written);
@@ -795,6 +811,14 @@ namespace megohttp {
 
             const int rc = inflate(&impl_->strm, Z_SYNC_FLUSH);
             written = out.size() - impl_->strm.avail_out;
+
+            // The probe byte was produced: the message really is over the cap,
+            // and the sink must not see it.
+            if (cap != 0 && written > cap) {
+                return Error{ErrorCode::WsCompressionResourceExceeded,
+                             ErrorPhase::Compression,
+                             string("decompressed message exceeded the output limit")};
+            }
 
             // Hand the newly-produced bytes to the caller's sink.
             if (written > before) {
