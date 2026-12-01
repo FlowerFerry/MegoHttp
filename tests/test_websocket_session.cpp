@@ -725,6 +725,21 @@ TEST_CASE("ws session closes with a close frame", "[websocket][session]") {
 }
 
 #if MEGOHTTP_HAS_WEBSOCKET_DEFLATE
+namespace {
+
+    // One compressed message, framed for a server-to-client send (unmasked,
+    // RSV1 set on the first frame). Params default to 15/15 with no context
+    // takeover, which is what a bare "permessage-deflate" acceptance means.
+    std::vector<uint8_t> compressed_server_frame(const std::vector<uint8_t>& plain) {
+        DeflateNegotiated params;
+        DeflateCompressor comp(params);
+        const std::vector<uint8_t> wire = comp.compress(plain);
+        return server_frame(WsOpcode::Binary,
+                            std::string(wire.begin(), wire.end()), true, true);
+    }
+
+} // namespace
+
 TEST_CASE("ws session negotiates permessage-deflate and sets RSV1", "[websocket][session][deflate]") {
     sock_init();
     WsEchoServer srv;
@@ -1105,7 +1120,181 @@ TEST_CASE("ws session rejects a compressed frame without negotiation",
     REQUIRE(wait_until([&] { return errored.load(); }));
     CHECK(seen.code() == ErrorCode::WsProtocolError);
 }
+
+TEST_CASE("ws session enforces max_wire_message_size", "[websocket][session][deflate][r02]") {
+    // The wire counter is the compressed payload as it arrives; a message may
+    // not exceed it even when the decoded size would fit.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate");
+
+    // Incompressible bytes: DEFLATE output is slightly LARGER than the input,
+    // so a 4 KiB message reliably exceeds a 200-byte wire limit while staying
+    // far below the decoded limit.
+    std::vector<uint8_t> plain(4096);
+    uint32_t seed = 0x12345678u;
+    for (auto& b : plain) {
+        seed = seed * 1664525u + 1013904223u;
+        b = static_cast<uint8_t>(seed >> 24);
+    }
+    const auto frame = compressed_server_frame(plain);
+    REQUIRE(frame.size() > 200);
+    srv.set_greeting(frame);
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    Error seen;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.max_wire_message_size = 200;
+    opts.max_decoded_message_size = 1024 * 1024;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_error([&](const Error& e) { seen = e; errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return errored.load(); }));
+    CHECK(seen.code() == ErrorCode::WsMessageTooLarge);
+}
+
+TEST_CASE("ws session enforces max_decoded_message_size", "[websocket][session][deflate][r02]") {
+    // A compression bomb: tiny on the wire, far past the decoded limit.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate");
+
+    const std::vector<uint8_t> plain(64 * 1024, 'a');
+    const auto frame = compressed_server_frame(plain);
+    REQUIRE(frame.size() < 1024);   // wire is far below its own limit
+    srv.set_greeting(frame);
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    Error seen;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.max_wire_message_size = 1024 * 1024;
+    opts.max_decoded_message_size = 1024;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_error([&](const Error& e) { seen = e; errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return errored.load(); }));
+    CHECK(seen.code() == ErrorCode::WsMessageTooLarge);
+}
+
+TEST_CASE("ws session applies max_decoded_message_size to a compressed message per frame",
+          "[websocket][session][deflate][r02]") {
+    // Incremental receive has its own decoded counter (rx_total_); a cap on the
+    // wire must not be what stops it.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate");
+
+    const std::vector<uint8_t> plain(64 * 1024, 'b');
+    const auto frame = compressed_server_frame(plain);
+    REQUIRE(frame.size() < 1024);
+    srv.set_greeting(frame);
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    Error seen;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.max_wire_message_size = 1024 * 1024;
+    opts.max_decoded_message_size = 1024;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->set_incremental_message_callbacks(
+        [](WsMessageType, bool) {}, [](const uint8_t*, size_t) { return true; }, [] {});
+    fx.session->on_error([&](const Error& e) { seen = e; errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return errored.load(); }));
+    CHECK(seen.code() == ErrorCode::WsMessageTooLarge);
+}
 #endif
+
+TEST_CASE("ws session applies max_decoded_message_size to uncompressed messages",
+          "[websocket][session][r02]") {
+    // The decoded limit is not a decompression-only rule: an uncompressed
+    // message of the same application-visible size must be refused too.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.set_greeting(server_frame(WsOpcode::Binary, std::string(100, 'x')));
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    Error seen;
+    WebSocketOptions opts;
+    opts.max_wire_message_size = 1024 * 1024;   // the wire is fine
+    opts.max_decoded_message_size = 64;         // the payload is not
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_error([&](const Error& e) { seen = e; errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return errored.load(); }));
+    CHECK(seen.code() == ErrorCode::WsMessageTooLarge);
+}
+
+TEST_CASE("ws session enforces max_frame_size", "[websocket][session][r02]") {
+    // Frame bytes (header included) are a separate counter from the message
+    // bytes: a single oversized frame must fail as a frame, not a message.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.set_greeting(server_frame(WsOpcode::Binary, std::string(100, 'x')));
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> errored{false};
+    Error seen;
+    WebSocketOptions opts;
+    opts.max_frame_size = 64;
+    opts.max_wire_message_size = 1024 * 1024;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_error([&](const Error& e) { seen = e; errored.store(true); });
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(wait_until([&] { return errored.load(); }));
+    CHECK(seen.code() == ErrorCode::WsFrameTooLarge);
+}
 
 TEST_CASE("ws incremental receive delivers begin/data/end and keeps on_message off",
           "[websocket][session]") {

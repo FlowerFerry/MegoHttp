@@ -510,9 +510,9 @@ namespace megohttp {
                                     "a control frame must not be compressed");
                     }
                 } else {
-                    if (len > limits_.max_frame_bytes) {
+                    if (limits_.max_frame_bytes > 0 && len > limits_.max_frame_bytes) {
                         return fail(ErrorCode::WsFrameTooLarge,
-                                    "frame exceeded max_frame_bytes");
+                                    "frame exceeded max_frame_size");
                     }
                 }
 
@@ -570,7 +570,7 @@ namespace megohttp {
                     incremental_message_bytes_ + f.payload.size() >
                         limits_.max_message_bytes) {
                     return fail(ErrorCode::WsMessageTooLarge,
-                                "message exceeded max_message_bytes");
+                                "message exceeded the wire message limit");
                 }
                 incremental_message_bytes_ += f.payload.size();
 
@@ -612,7 +612,7 @@ namespace megohttp {
             if (limits_.max_message_bytes > 0 &&
                 message_.size() + f.payload.size() > limits_.max_message_bytes) {
                 return fail(ErrorCode::WsMessageTooLarge,
-                            "message exceeded max_message_bytes");
+                            "message exceeded the wire message limit");
             }
             message_.insert(message_.end(), f.payload.begin(), f.payload.end());
 

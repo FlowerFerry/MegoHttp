@@ -366,6 +366,24 @@ value. A response must carry `Sec-WebSocket-Extensions` at most once (RFC 6455
 11.3.2; a request may repeat it), so two response lines fail the handshake even
 when both entries were offered.
 
+WebSocket receive limits are counted on three different things, so wire
+traffic and application-visible memory can be bounded separately (`0` means
+unlimited for `max_frame_size` / `max_message_size`; the two newer fields
+default to `0`, which inherits `max_message_size`):
+
+  max_frame_size            wire FRAME bytes: header + mask + payload
+  max_wire_message_size     wire MESSAGE bytes: the sum of frame payloads, no
+                            headers or mask - the compressed size on the wire
+                            for a compressed message
+  max_decoded_message_size  DECODED payload bytes of one message (what the
+                            application sees); it applies to uncompressed
+                            messages too, so a peer cannot bypass it by not
+                            compressing
+  max_message_size          legacy: inbound decoded bytes, outbound raw bytes
+
+A compressed message may be tiny on the wire and still be refused for its
+decoded size, and the reverse.
+
 WebSocket incremental receive (once set, `on_message` is not called; returning
 false from `data` requests a pause):
 

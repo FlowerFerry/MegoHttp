@@ -100,6 +100,8 @@ namespace megohttp {
     class WsFrameDecoder {
     public:
         struct Limits {
+            // 0 means unlimited for both, matching the WebSocketOptions knobs
+            // this decoder is normally constructed from.
             size_t max_frame_bytes{1 * 1024 * 1024};
             size_t max_message_bytes{16 * 1024 * 1024};
         };

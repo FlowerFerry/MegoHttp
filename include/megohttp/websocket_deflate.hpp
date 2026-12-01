@@ -103,7 +103,9 @@ struct DeflateNegotiated {
 // A bound of 0 means "no bound on that side"; any non-zero bound must be
 // 8..15. Bounds apply to the AGREED values, including the RFC default of 15
 // when the server omits the parameter: max_server_window_bits = 12 therefore
-// rejects a response that says nothing, because silence means 15.
+// rejects a response that says nothing, because silence means 15. For the send
+// direction the agreed value is the server's answer (client_window_bits), not
+// the smaller window the client compresses with (client_window_bits_used).
 struct DeflateConstraints {
     int min_server_window_bits = 0;   // receive direction, inclusive
     int max_server_window_bits = 0;
@@ -118,11 +120,18 @@ struct DeflateConstraints {
     bool forbid_server_no_context_takeover = false;
 
     // Reject the result if the server put these parameters in the response at
-    // all, even with a legal value. RFC 7692 lets a server return either
-    // parameter without being asked, so an application that needs a stable
-    // window may prefer to refuse the negotiation. server_max_window_bits is
-    // the one a compliant server sends most often, so forbidding it is a real
-    // option rather than a curiosity.
+    // all, even with a legal value, so an application that needs a stable
+    // window may prefer to refuse the negotiation. The two flags are NOT
+    // symmetric, because the server's freedom differs:
+    //
+    //   server_max_window_bits  RFC 7692 7.1.2.1 lets a server return it even
+    //                           when the offer did not carry it, so this flag
+    //                           is a real defence against an unasked choice.
+    //   client_max_window_bits  7.1.2.2 forbids the server from returning it
+    //                           unless the offer included it, and the parser
+    //                           already fails that case. The flag therefore
+    //                           only bites when the offer did ask (as a hint),
+    //                           where it refuses the echo.
     bool forbid_server_max_window_bits = false;
     bool forbid_client_max_window_bits = false;
 };
@@ -174,8 +183,8 @@ std::optional<DeflateOptions> parse_deflate_offer(const Headers& headers);
 //     a value on a parameter that takes none, a missing value on one that
 //     requires it)
 //   - the same parameter twice, or the extension entry twice
-//   - client_max_window_bits when the offer did not include it, or a window
-//     value larger than the offered one
+//   - client_max_window_bits when the offer did not include it (a larger value
+//     than the offered hint IS legal; the offer value is a hint, see below)
 //
 // `offer` is the same DeflateOptions used to build the offer; the function
 // derives which parameters were offered exactly as the offer builder does.

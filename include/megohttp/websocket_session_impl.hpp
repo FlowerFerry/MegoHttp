@@ -7,6 +7,24 @@
 
 namespace megohttp {
 
+    // R-02: the inbound limits count three different things. 0 in either message
+    // limit means "inherit max_message_size", so a caller that only sets the
+    // legacy field keeps its old behaviour (max_message_size == 0 is unlimited,
+    // like the other size knobs).
+    namespace websocket_session_detail {
+
+        inline size_t wire_message_limit(const WebSocketOptions& o) noexcept {
+            return o.max_wire_message_size != 0 ? o.max_wire_message_size
+                                                : o.max_message_size;
+        }
+
+        inline size_t decoded_message_limit(const WebSocketOptions& o) noexcept {
+            return o.max_decoded_message_size != 0 ? o.max_decoded_message_size
+                                                   : o.max_message_size;
+        }
+
+    } // namespace websocket_session_detail
+
     using detail::ascii_iequals;
     using detail::sb_append;
     using detail::sb_release;
@@ -53,7 +71,10 @@ namespace megohttp {
         : stream_(std::move(stream)), opts_(options), executor_(std::move(executor)) {
         WsFrameDecoder::Limits lim;
         lim.max_frame_bytes = opts_.max_frame_size;
-        lim.max_message_bytes = opts_.max_message_size;
+        // The decoder reassembles frame PAYLOADS, so its message counter is the
+        // wire limit; the decoded limit is enforced where the payload is
+        // inflated (and, for uncompressed messages, in on_message).
+        lim.max_message_bytes = websocket_session_detail::wire_message_limit(opts_);
 
         decoder_cbs_ = std::make_unique<WsDecoderBridge>(*this);
         decoder_ = std::make_unique<WsFrameDecoder>(*decoder_cbs_, lim);
@@ -1292,10 +1313,14 @@ namespace megohttp {
                                                    bool compressed) {
         if (!compressed) {
             // Uncompressed path: no inflation, but the size and UTF-8 rules are
-            // identical, so it goes through the same validators.
-            if (payload.size() > opts_.max_message_size) {
+            // identical, so it goes through the same validators. The decoded
+            // limit applies here too: a peer must not bypass it by choosing not
+            // to compress (wire == decoded for this message).
+            const size_t decoded_limit =
+                websocket_session_detail::decoded_message_limit(opts_);
+            if (decoded_limit != 0 && payload.size() > decoded_limit) {
                 const Error e{ErrorCode::WsMessageTooLarge, ErrorPhase::TargetProtocol,
-                              string("message exceeded max_message_size")};
+                              string("message exceeded max_decoded_message_size")};
                 report_error(e);
                 return e;
             }
@@ -1335,13 +1360,15 @@ namespace megohttp {
 
         byte_buffer plain;
         WsUtf8Validator validator;
+        const size_t decoded_limit =
+            websocket_session_detail::decoded_message_limit(opts_);
         size_t total = 0;
         Error sink_error;
         bool overflow = false;
 
         auto sink = [&](const uint8_t* data, size_t size) -> bool {
             total += size;
-            if (total > opts_.max_message_size) {
+            if (decoded_limit != 0 && total > decoded_limit) {
                 overflow = true;
                 return false;
             }
@@ -1356,17 +1383,24 @@ namespace megohttp {
             return true;
         };
 
-        auto r = deflate_in_->decompress_streaming(payload, opts_.max_message_size, sink);
+        auto r = deflate_in_->decompress_streaming(payload, decoded_limit, sink);
         if (!r) {
             // A sink abort is reported as the caller's own error, not as a
-            // compression failure: the bytes were well-formed DEFLATE.
+            // compression failure: the bytes were well-formed DEFLATE. The
+            // inflater's own cap and a sink overflow are the same size
+            // violation, so both surface as WsMessageTooLarge -- the code an
+            // uncompressed message of that size would get.
+            const bool too_large =
+                overflow ||
+                (decoded_limit != 0 &&
+                 r.error().code() == ErrorCode::WsCompressionResourceExceeded);
             const Error e = sink_error.code() != ErrorCode::Success
                                 ? sink_error
-                                : (overflow
+                                : (too_large
                                        ? Error{ErrorCode::WsMessageTooLarge,
                                                ErrorPhase::TargetProtocol,
                                                string("decompressed message exceeded "
-                                                      "max_message_size")}
+                                                      "max_decoded_message_size")}
                                        : r.error());
             report_error(e);
             return e;
@@ -1489,12 +1523,13 @@ namespace megohttp {
         }
         if (size == 0) return VoidResult{};
 
-        if (opts_.max_message_size != 0 &&
-            (rx_total_ >= opts_.max_message_size ||
-             size > opts_.max_message_size - rx_total_)) {
+        const size_t decoded_limit =
+            websocket_session_detail::decoded_message_limit(opts_);
+        if (decoded_limit != 0 &&
+            (rx_total_ >= decoded_limit || size > decoded_limit - rx_total_)) {
             rx_incremental_active_ = false;
             return Error{ErrorCode::WsMessageTooLarge, ErrorPhase::TargetProtocol,
-                         string("incoming message exceeded max_message_size")};
+                         string("incoming message exceeded max_decoded_message_size")};
         }
         if (rx_type_ == WsMessageType::Text && !rx_validator_.feed(data, size)) {
             rx_incremental_active_ = false;
@@ -1531,18 +1566,25 @@ namespace megohttp {
                              string("permessage-deflate is not available")};
             }
             size_t remaining = 0;
-            if (opts_.max_message_size != 0) {
-                if (rx_total_ > opts_.max_message_size) {
+            const size_t decoded_limit =
+                websocket_session_detail::decoded_message_limit(opts_);
+            if (decoded_limit != 0) {
+                if (rx_total_ > decoded_limit) {
                     rx_incremental_active_ = false;
                     return Error{ErrorCode::WsMessageTooLarge, ErrorPhase::TargetProtocol,
-                                 string("incoming message exceeded max_message_size")};
+                                 string("incoming message exceeded max_decoded_message_size")};
                 }
-                remaining = opts_.max_message_size - rx_total_;
+                remaining = decoded_limit - rx_total_;
                 if (remaining == 0) remaining = 1;  // allow zero-output chunks
             }
             auto out = deflate_in_->decompress_chunk(data, size, remaining);
             if (!out) {
                 rx_incremental_active_ = false;
+                if (decoded_limit != 0 &&
+                    out.error().code() == ErrorCode::WsCompressionResourceExceeded) {
+                    return Error{ErrorCode::WsMessageTooLarge, ErrorPhase::TargetProtocol,
+                                 string("incoming message exceeded max_decoded_message_size")};
+                }
                 return out.error();
             }
             return deliver_incremental_plain(out.value().data(), out.value().size());
@@ -1569,18 +1611,25 @@ namespace megohttp {
                              string("permessage-deflate is not available")};
             }
             size_t remaining = 0;
-            if (opts_.max_message_size != 0) {
-                if (rx_total_ > opts_.max_message_size) {
+            const size_t decoded_limit =
+                websocket_session_detail::decoded_message_limit(opts_);
+            if (decoded_limit != 0) {
+                if (rx_total_ > decoded_limit) {
                     rx_incremental_active_ = false;
                     return Error{ErrorCode::WsMessageTooLarge, ErrorPhase::TargetProtocol,
-                                 string("incoming message exceeded max_message_size")};
+                                 string("incoming message exceeded max_decoded_message_size")};
                 }
-                remaining = opts_.max_message_size - rx_total_;
+                remaining = decoded_limit - rx_total_;
                 if (remaining == 0) remaining = 1;  // allow zero-output final flush
             }
             auto out = deflate_in_->end_message(remaining);
             if (!out) {
                 rx_incremental_active_ = false;
+                if (decoded_limit != 0 &&
+                    out.error().code() == ErrorCode::WsCompressionResourceExceeded) {
+                    return Error{ErrorCode::WsMessageTooLarge, ErrorPhase::TargetProtocol,
+                                 string("incoming message exceeded max_decoded_message_size")};
+                }
                 return out.error();
             }
             auto r = deliver_incremental_plain(out.value().data(), out.value().size());

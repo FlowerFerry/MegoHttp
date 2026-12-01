@@ -90,6 +90,27 @@ namespace megohttp {
         // inserting a member in the middle would shift every positional
         // initialiser after it.
         DeflateConstraints deflate_constraints{};
+
+        // Inbound message limits, each counting a DIFFERENT thing. 0 in either
+        // message limit means "inherit max_message_size", which is how a caller
+        // that only sets the legacy field keeps its old behaviour; 0 in
+        // max_message_size itself means unlimited.
+        //
+        //   max_message_size          inbound DECODED bytes, and outbound raw
+        //                             bytes per message (legacy field)
+        //   max_frame_size            wire FRAME bytes: header + mask + payload
+        //   max_wire_message_size     wire MESSAGE bytes: the sum of frame
+        //                             PAYLOADS, no headers or mask. For a
+        //                             compressed message this is the compressed
+        //                             size that arrives on the wire.
+        //   max_decoded_message_size  DECODED payload bytes of one message: what
+        //                             the application sees. Applies to
+        //                             uncompressed messages too, so a peer
+        //                             cannot bypass it by skipping compression.
+        //
+        // Appended at the end for the same aggregate-compatibility reason.
+        size_t max_wire_message_size{0};
+        size_t max_decoded_message_size{0};
     };
 
     class WebSocketSession : public std::enable_shared_from_this<WebSocketSession> {
