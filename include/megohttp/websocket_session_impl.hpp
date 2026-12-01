@@ -98,6 +98,27 @@ namespace megohttp {
             return;
         }
 
+#if MEGOHTTP_HAS_WEBSOCKET_DEFLATE
+        // A self-contradictory compression policy is a LOCAL configuration
+        // error: refuse it before the offer goes out, so a bad constraint can
+        // never surface as a mysterious handshake failure after the server has
+        // already answered (task book 12.1A: an unsupported local window
+        // configuration must be rejected before sending the handshake).
+        if (opts_.enable_deflate) {
+            const auto cfg =
+                validate_deflate_local_config(opts_.deflate, opts_.deflate_constraints);
+            if (!cfg) {
+                auto cb = std::move(open_cb_);
+                open_cb_ = nullptr;
+                state_.store(WebSocketState::Closed);
+                if (cb) {
+                    try { cb(cfg.error()); } catch (...) {}
+                }
+                return;
+            }
+        }
+#endif
+
         // A local copy: on_before_handshake and async_prepare_headers mutate the
         // header set for THIS attempt only, and the caller's Headers must not be
         // changed behind its back (a reconnect would then carry the previous
@@ -255,15 +276,16 @@ namespace megohttp {
             if (opts_.deflate.server_no_context_takeover) {
                 sb_append(d, "; server_no_context_takeover");
             }
-            // client_max_window_bits may be offered WITHOUT a value ("you may
-            // pick"), which is exactly what nullopt means here.
-            if (opts_.deflate.client_max_window_bits > 0 &&
-                opts_.deflate.client_max_window_bits < 15) {
+            // 15 is the RFC 7692 default and is expressed by omitting the
+            // parameter; 0 means the caller refused to offer it at all; 8..14
+            // goes out with its value. deflate_offer_has_*_window_bits() is the
+            // single definition of that rule, shared with the validator that
+            // judges the server's answer.
+            if (deflate_offer_has_client_max_window_bits(opts_.deflate)) {
                 sb_append(d, "; client_max_window_bits=");
                 sb_append(d, to_view(format("{}", opts_.deflate.client_max_window_bits)));
             }
-            if (opts_.deflate.server_max_window_bits > 0 &&
-                opts_.deflate.server_max_window_bits < 15) {
+            if (deflate_offer_has_server_max_window_bits(opts_.deflate)) {
                 sb_append(d, "; server_max_window_bits=");
                 sb_append(d, to_view(format("{}", opts_.deflate.server_max_window_bits)));
             }
@@ -430,7 +452,11 @@ namespace megohttp {
         // Three outcomes must stay distinct (spec 12.1A):
         //   accepted            -> build the contexts
         //   not returned at all -> continue UNCOMPRESSED (legal)
-        //   accepted but unusable -> handshake failure
+        //   accepted but unusable or forbidden -> handshake failure
+        // The failure carries WsCompressionNegotiationFailed, not the generic
+        // WsHandshakeFailed, so a caller can tell "the server refused the
+        // extension" (which is fine, we continue plain) from "the server
+        // accepted a configuration I cannot run with" (which is fatal).
         deflate_negotiated_ = DeflateNegotiated{};
 #if MEGOHTTP_HAS_WEBSOCKET_DEFLATE
         deflate_out_.reset();
@@ -440,24 +466,24 @@ namespace megohttp {
             if (const auto e = headers.get("sec-websocket-extensions")) {
                 ext_only.set("sec-websocket-extensions", *e);
             }
-            if (const auto agreed = parse_deflate_offer(ext_only)) {
-                deflate_negotiated_.enabled = true;
-                deflate_negotiated_.server_window_bits = agreed->server_max_window_bits;
-                deflate_negotiated_.client_window_bits = agreed->client_max_window_bits;
-                deflate_negotiated_.server_no_context_takeover = agreed->server_no_context_takeover;
-                deflate_negotiated_.client_no_context_takeover = agreed->client_no_context_takeover;
-
-                // The server may answer with no_context_takeover even when we did
-                // not ask, and RFC 7692 forbids rejecting that. What it must NOT
-                // do is answer with a parameter we cannot honour.
-                if (deflate_negotiated_.server_window_bits < 8 ||
-                    deflate_negotiated_.server_window_bits > 15 ||
-                    deflate_negotiated_.client_window_bits < 8 ||
-                    deflate_negotiated_.client_window_bits > 15) {
-                    deflate_negotiated_ = DeflateNegotiated{};
-                    finish_handshake_failure(); return true;
+            const DeflateResponse resp = parse_deflate_response(ext_only, opts_.deflate);
+            if (resp.status == DeflateResponse::Status::Malformed) {
+                finish_handshake_failure(Error{ErrorCode::WsCompressionNegotiationFailed,
+                                               ErrorPhase::TargetProtocol, resp.error});
+                return true;
+            }
+            if (resp.status == DeflateResponse::Status::Accepted) {
+                // RFC 7692 checks passed; now the caller's own policy. A
+                // response the caller ruled out is a failure, never a silent
+                // downgrade: continuing compressed with an unwanted window is
+                // exactly the ambiguity 6.6 forbids.
+                const auto accepted =
+                    validate_deflate_constraints(resp, opts_.deflate_constraints);
+                if (!accepted) {
+                    finish_handshake_failure(accepted.error());
+                    return true;
                 }
-
+                deflate_negotiated_ = resp.agreed;
                 deflate_out_ = std::make_unique<DeflateCompressor>(deflate_negotiated_);
                 deflate_in_ = std::make_unique<DeflateDecompressor>(deflate_negotiated_);
             }
@@ -516,6 +542,27 @@ namespace megohttp {
             try { cb(e); } catch (...) {}
         } else if (err_cb) {
             try { err_cb(e); } catch (...) {}
+        }
+        state_.store(WebSocketState::Closed);
+        if (stream_) stream_->async_close(nullptr);
+    }
+
+    inline void WebSocketSession::finish_handshake_failure(const Error& cause) {
+        // Same terminal path as the generic overload, but the cause is already
+        // known (a negotiation rule or a caller constraint). Keeping its code
+        // and message is what makes "the server declined the extension" (legal,
+        // continue uncompressed) distinguishable from "the server accepted a
+        // configuration this client refuses" (fatal) in the caller's callback
+        // and in the logs.
+        ErrorCallback err_cb;
+        err_cb = std::move(error_cb_);
+        error_cb_ = nullptr;
+        if (open_cb_) {
+            auto cb = std::move(open_cb_);
+            open_cb_ = nullptr;
+            try { cb(cause); } catch (...) {}
+        } else if (err_cb) {
+            try { err_cb(cause); } catch (...) {}
         }
         state_.store(WebSocketState::Closed);
         if (stream_) stream_->async_close(nullptr);

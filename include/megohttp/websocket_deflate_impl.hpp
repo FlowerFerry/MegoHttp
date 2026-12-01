@@ -53,6 +53,19 @@ namespace megohttp {
             return true;
         }
 
+        // RFC 7692 window-bits parameter: a decimal integer 8..15 written
+        // without leading zeroes. Leading zeroes are an invalid value, not a
+        // formatting quirk, so "08" must be refused rather than parsed as 8.
+        inline bool parse_window_bits(string_view v, int& out) {
+            if (!parse_int(v, out)) return false;
+            if (v.size() > 1 && v[0] == '0') return false;
+            return out >= 8 && out <= 15;
+        }
+
+        // Which parameters the client actually put in the offer is decided by
+        // websocket_deflate.hpp's deflate_offer_has_*_window_bits() so the
+        // offer builder and this validator cannot drift apart.
+
     } // namespace websocket_deflate_detail
 
     // -----------------------------------------------------------------------
@@ -108,6 +121,282 @@ namespace megohttp {
             return opts;
         }
         return std::nullopt;
+    }
+
+    // -----------------------------------------------------------------------
+    // Response validation (RFC 7692 section 7.1)
+    // -----------------------------------------------------------------------
+    //
+    // Deliberately much stricter than parse_deflate_offer(). An offer parser
+    // must tolerate whatever a peer sends because the server decides; a client
+    // must instead refuse a response it cannot execute, rather than silently
+    // running with a configuration it never agreed to (task book 12.1A:
+    // "不得接受 RFC 不允许的额外参数或取值").
+    inline DeflateResponse parse_deflate_response(const Headers& headers,
+                                                  const DeflateOptions& offer) {
+        using namespace websocket_deflate_detail;
+
+        DeflateResponse out;
+        const auto hdr = headers.get("sec-websocket-extensions");
+        if (!hdr || hdr->empty()) return out;   // NotPresent: continue uncompressed
+
+        // RFC 6455 section 9.1: the server must not accept the same extension
+        // twice, and a client cannot tell which configuration would be in
+        // effect, so two entries are a failure rather than "take the first".
+        const std::vector<string_view> entries = split_commas(*hdr);
+        string_view entry;
+        int found = 0;
+        for (const string_view e : entries) {
+            const size_t semi = e.find(';');
+            const string_view name = trim(semi == string_view::npos ? e : e.substr(0, semi));
+            if (!ieq(name, "permessage-deflate")) continue;
+            ++found;
+            if (found == 1) entry = e;
+        }
+        if (found == 0) return out;             // NotPresent
+        if (found > 1) {
+            out.status = DeflateResponse::Status::Malformed;
+            out.error = string("the server returned permessage-deflate more than once");
+            return out;
+        }
+
+        auto malformed = [&out](const char* why) {
+            out.status = DeflateResponse::Status::Malformed;
+            out.error = string(why);
+            return out;
+        };
+
+        int server_bits = 15;
+        int client_bits = 15;
+        bool server_no_context_takeover = false;
+        bool client_no_context_takeover = false;
+        bool seen_server_bits = false;
+        bool seen_client_bits = false;
+        bool seen_server_nct = false;
+        bool seen_client_nct = false;
+
+        size_t pos = entry.find(';');
+        pos = (pos == string_view::npos) ? entry.size() : pos + 1;
+        while (pos < entry.size()) {
+            size_t next = entry.find(';', pos);
+            if (next == string_view::npos) next = entry.size();
+            const string_view param = trim(entry.substr(pos, next - pos));
+            pos = next + 1;
+            if (param.empty()) continue;
+
+            const size_t eq = param.find('=');
+            const bool has_value = (eq != string_view::npos);
+            const string_view pname =
+                trim(has_value ? param.substr(0, eq) : param);
+            string_view pvalue = has_value ? trim(param.substr(eq + 1)) : string_view{};
+            // RFC 6455 extension-param allows token or quoted-string values.
+            if (has_value && pvalue.size() >= 2 &&
+                pvalue.front() == '"' && pvalue.back() == '"') {
+                pvalue = pvalue.substr(1, pvalue.size() - 2);
+            }
+
+            if (ieq(pname, "server_max_window_bits")) {
+                if (seen_server_bits) {
+                    return malformed("server_max_window_bits appears more than once");
+                }
+                seen_server_bits = true;
+                if (!has_value) {
+                    return malformed("server_max_window_bits requires a value in a response");
+                }
+                int v = 0;
+                if (!parse_window_bits(pvalue, v)) {
+                    return malformed("server_max_window_bits is not an integer in 8..15 "
+                                     "without leading zeroes");
+                }
+                if (deflate_offer_has_server_max_window_bits(offer) &&
+                    v > offer.server_max_window_bits) {
+                    return malformed("server_max_window_bits is larger than the value offered");
+                }
+                server_bits = v;
+            } else if (ieq(pname, "client_max_window_bits")) {
+                if (seen_client_bits) {
+                    return malformed("client_max_window_bits appears more than once");
+                }
+                seen_client_bits = true;
+                if (!has_value) {
+                    // Only an OFFER may carry this parameter without a value.
+                    return malformed("client_max_window_bits requires a value in a response");
+                }
+                if (!deflate_offer_has_client_max_window_bits(offer)) {
+                    return malformed("client_max_window_bits was returned although the offer "
+                                     "did not include it");
+                }
+                int v = 0;
+                if (!parse_window_bits(pvalue, v)) {
+                    return malformed("client_max_window_bits is not an integer in 8..15 "
+                                     "without leading zeroes");
+                }
+                if (v > offer.client_max_window_bits) {
+                    return malformed("client_max_window_bits is larger than the value offered");
+                }
+                // zlib silently promotes a raw-deflate window of 8 to 9
+                // (deflate.c: "until 256-byte window bug fixed"), so a
+                // compressor cannot honour a negotiated 256-byte window. Using
+                // the promoted size would emit back-references the peer has no
+                // window for, which is exactly the "must be able to execute
+                // what was negotiated" rule in 12.1A.
+                if (v == 8) {
+                    return malformed("a 256-byte window (8) cannot be used for the send "
+                                     "direction by this build");
+                }
+                client_bits = v;
+            } else if (ieq(pname, "server_no_context_takeover")) {
+                if (seen_server_nct) {
+                    return malformed("server_no_context_takeover appears more than once");
+                }
+                seen_server_nct = true;
+                if (has_value) {
+                    return malformed("server_no_context_takeover takes no value");
+                }
+                server_no_context_takeover = true;
+            } else if (ieq(pname, "client_no_context_takeover")) {
+                if (seen_client_nct) {
+                    return malformed("client_no_context_takeover appears more than once");
+                }
+                seen_client_nct = true;
+                if (has_value) {
+                    return malformed("client_no_context_takeover takes no value");
+                }
+                client_no_context_takeover = true;
+            } else {
+                return malformed("the response contains an extension parameter not defined "
+                                 "for permessage-deflate");
+            }
+        }
+
+        out.status = DeflateResponse::Status::Accepted;
+        out.agreed.enabled = true;
+        out.agreed.server_window_bits = server_bits;
+        out.agreed.client_window_bits = client_bits;
+        out.agreed.server_no_context_takeover = server_no_context_takeover;
+        out.agreed.client_no_context_takeover = client_no_context_takeover;
+        out.server_max_window_bits_present = seen_server_bits;
+        out.client_max_window_bits_present = seen_client_bits;
+        return out;
+    }
+
+    inline VoidResult validate_deflate_constraints(const DeflateResponse& response,
+                                                   const DeflateConstraints& constraints) {
+        // Nothing was agreed, so there is nothing to constrain: the session
+        // continues uncompressed, which is not a failure.
+        if (response.status != DeflateResponse::Status::Accepted) return VoidResult{};
+
+        const DeflateNegotiated& agreed = response.agreed;
+        auto reject = [](string what) -> VoidResult {
+            return Error{ErrorCode::WsCompressionNegotiationFailed, ErrorPhase::TargetProtocol,
+                         what};
+        };
+
+        // --- acceptable range -------------------------------------------------
+        if (constraints.min_server_window_bits != 0 &&
+            agreed.server_window_bits < constraints.min_server_window_bits) {
+            return reject(format("permessage-deflate rejected: the server chose a {} bit window, "
+                                 "below the configured minimum {}",
+                                 agreed.server_window_bits,
+                                 constraints.min_server_window_bits));
+        }
+        if (constraints.max_server_window_bits != 0 &&
+            agreed.server_window_bits > constraints.max_server_window_bits) {
+            return reject(format("permessage-deflate rejected: the server chose a {} bit window, "
+                                 "above the configured maximum {}",
+                                 agreed.server_window_bits,
+                                 constraints.max_server_window_bits));
+        }
+        if (constraints.min_client_window_bits != 0 &&
+            agreed.client_window_bits < constraints.min_client_window_bits) {
+            return reject(format("permessage-deflate rejected: the agreed send window is {} bits, "
+                                 "below the configured minimum {}",
+                                 agreed.client_window_bits,
+                                 constraints.min_client_window_bits));
+        }
+        if (constraints.max_client_window_bits != 0 &&
+            agreed.client_window_bits > constraints.max_client_window_bits) {
+            return reject(format("permessage-deflate rejected: the agreed send window is {} bits, "
+                                 "above the configured maximum {}",
+                                 agreed.client_window_bits,
+                                 constraints.max_client_window_bits));
+        }
+
+        // --- hard constraints -------------------------------------------------
+        if (constraints.require_server_no_context_takeover &&
+            !agreed.server_no_context_takeover) {
+            return reject(string("permessage-deflate rejected: the configuration requires "
+                                 "server_no_context_takeover but the server keeps its context "
+                                 "between messages"));
+        }
+        if (constraints.forbid_server_no_context_takeover &&
+            agreed.server_no_context_takeover) {
+            return reject(string("permessage-deflate rejected: the configuration forbids "
+                                 "server_no_context_takeover but the server returned it"));
+        }
+        if (constraints.forbid_server_max_window_bits &&
+            response.server_max_window_bits_present) {
+            return reject(string("permessage-deflate rejected: the response contains "
+                                 "server_max_window_bits, which the configuration forbids"));
+        }
+        if (constraints.forbid_client_max_window_bits &&
+            response.client_max_window_bits_present) {
+            return reject(string("permessage-deflate rejected: the response contains "
+                                 "client_max_window_bits, which the configuration forbids"));
+        }
+        return VoidResult{};
+    }
+
+    inline VoidResult validate_deflate_local_config(const DeflateOptions& options,
+                                                    const DeflateConstraints& constraints) {
+        auto bad = [](string why) -> VoidResult {
+            return Error{ErrorCode::WsCompressionUnsupportedLocalConfig,
+                         ErrorPhase::TargetProtocol, why};
+        };
+
+        // 0 means "do not offer the parameter"; anything else must be a window
+        // this build can actually execute. The two directions differ on 8: the
+        // decompressor handles a 256-byte window, but zlib silently promotes a
+        // deflate window of 8 to 9 (deflate.c: "until 256-byte window bug
+        // fixed"), so the send direction must never promise it.
+        auto server_window_ok = [](int v) { return v == 0 || (v >= 8 && v <= 15); };
+        auto client_window_ok = [](int v) { return v == 0 || (v >= 9 && v <= 15); };
+        if (!server_window_ok(options.server_max_window_bits)) {
+            return bad(format("permessage-deflate: server_max_window_bits {} is not 0 or 8..15",
+                              options.server_max_window_bits));
+        }
+        if (!client_window_ok(options.client_max_window_bits)) {
+            return bad(format("permessage-deflate: client_max_window_bits {} is not 0 or 9..15 "
+                              "(a 256-byte deflate window is not supported)",
+                              options.client_max_window_bits));
+        }
+
+        auto bound_ok = [](int v) { return v == 0 || (v >= 8 && v <= 15); };
+        if (!bound_ok(constraints.min_server_window_bits) ||
+            !bound_ok(constraints.max_server_window_bits) ||
+            !bound_ok(constraints.min_client_window_bits) ||
+            !bound_ok(constraints.max_client_window_bits)) {
+            return bad(string("permessage-deflate: a window bound is outside 0 or 8..15"));
+        }
+
+        if (constraints.min_server_window_bits != 0 &&
+            constraints.max_server_window_bits != 0 &&
+            constraints.min_server_window_bits > constraints.max_server_window_bits) {
+            return bad(string("permessage-deflate: min_server_window_bits is greater than "
+                              "max_server_window_bits"));
+        }
+        if (constraints.min_client_window_bits != 0 &&
+            constraints.max_client_window_bits != 0 &&
+            constraints.min_client_window_bits > constraints.max_client_window_bits) {
+            return bad(string("permessage-deflate: min_client_window_bits is greater than "
+                              "max_client_window_bits"));
+        }
+        if (constraints.require_server_no_context_takeover &&
+            constraints.forbid_server_no_context_takeover) {
+            return bad(string("permessage-deflate: require_server_no_context_takeover and "
+                              "forbid_server_no_context_takeover contradict each other"));
+        }
+        return VoidResult{};
     }
 
     inline string build_deflate_response(const DeflateNegotiated& params) {

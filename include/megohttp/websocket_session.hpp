@@ -64,6 +64,13 @@ namespace megohttp {
         // rather than silently sending a proposal we cannot honour.
         bool enable_deflate{false};
         DeflateOptions deflate{};
+        // What this client will ACCEPT after the server answers (task book 6.6:
+        // preference, acceptable range and hard constraint are three separate
+        // layers). Default-constructed means "accept any RFC-legal result",
+        // which is what a caller that only expresses preferences expects. A
+        // violation fails the handshake with WsCompressionNegotiationFailed
+        // instead of quietly running with a configuration the caller ruled out.
+        DeflateConstraints deflate_constraints{};
         size_t max_message_size{16 * 1024 * 1024};
         size_t max_frame_size{1 * 1024 * 1024};
         // Total bytes allowed to sit in the send queue (compressed payload +
@@ -212,6 +219,11 @@ namespace megohttp {
         bool parse_handshake_response();
         static size_t find_double_crlf(const byte_buffer& buf);
         void finish_handshake_failure();
+        // Same terminal path, but the caller already knows why (a negotiation
+        // rule or a caller constraint) and the code must say so: a deflate
+        // negotiation failure is not the generic WsHandshakeFailed, and the
+        // message names the violated rule.
+        void finish_handshake_failure(const Error& cause);
 
         VoidResult handle_control_frame(const WsFrame& frame);
 

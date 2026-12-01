@@ -557,3 +557,294 @@ TEST_CASE("deflate streaming output can be UTF-8 validated per chunk",
     CHECK(v.complete());
     CHECK(bytes == input.size());
 }
+
+// ---------------------------------------------------------------------------
+// Negotiation result validation (task book 6.6 / 12.1A, RFC 7692 section 7.1)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("permessage-deflate response: RFC 7692 acceptance rules",
+          "[websocket][deflate][negotiation]") {
+    auto headers_with = [](const char* v) {
+        Headers h;
+        h.set("Sec-WebSocket-Extensions", v);
+        return h;
+    };
+    const DeflateOptions offer;   // 15/15: both params offered by omission
+
+    SECTION("no response header means the extension was declined, not failed") {
+        auto r = parse_deflate_response(Headers{}, offer);
+        REQUIRE(r.status == DeflateResponse::Status::NotPresent);
+        REQUIRE(!r.agreed.enabled);
+    }
+
+    SECTION("a bare accept is legal") {
+        auto r = parse_deflate_response(headers_with("permessage-deflate"), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Accepted);
+        CHECK(r.agreed.enabled);
+        CHECK(r.agreed.server_window_bits == 15);
+        CHECK(r.agreed.client_window_bits == 15);
+        CHECK(!r.server_max_window_bits_present);
+        CHECK(!r.client_max_window_bits_present);
+    }
+
+    SECTION("server_max_window_bits may be returned without being asked") {
+        // RFC 7692 7.1.2.1 explicitly allows this; a compliant server often
+        // does it, so refusing it would break interoperability.
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=12"), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Accepted);
+        CHECK(r.agreed.server_window_bits == 12);
+        CHECK(r.server_max_window_bits_present);
+    }
+
+    SECTION("a quoted value is legal (RFC 6455 extension-param)") {
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=\"12\""), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Accepted);
+        CHECK(r.agreed.server_window_bits == 12);
+    }
+
+    SECTION("no_context_takeover may be returned without being asked") {
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_no_context_takeover; "
+                         "client_no_context_takeover"),
+            offer);
+        REQUIRE(r.status == DeflateResponse::Status::Accepted);
+        CHECK(r.agreed.server_no_context_takeover);
+        CHECK(r.agreed.client_no_context_takeover);
+    }
+
+    SECTION("client_max_window_bits returned although the offer omitted it") {
+        // RFC 7692 7.1.2.2: the response MUST NOT include it in that case.
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; client_max_window_bits=12"), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+        CHECK(!r.error.empty());
+    }
+
+    SECTION("client_max_window_bits is accepted when it was offered, up to the offer") {
+        DeflateOptions o;
+        o.client_max_window_bits = 12;
+
+        auto ok = parse_deflate_response(
+            headers_with("permessage-deflate; client_max_window_bits=10"), o);
+        REQUIRE(ok.status == DeflateResponse::Status::Accepted);
+        CHECK(ok.agreed.client_window_bits == 10);
+
+        auto too_big = parse_deflate_response(
+            headers_with("permessage-deflate; client_max_window_bits=13"), o);
+        REQUIRE(too_big.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("window bits outside 8..15, or with a leading zero, are invalid") {
+        const char* bad[] = {
+            "permessage-deflate; server_max_window_bits=7",
+            "permessage-deflate; server_max_window_bits=16",
+            "permessage-deflate; server_max_window_bits=08",
+            "permessage-deflate; server_max_window_bits=0",
+            "permessage-deflate; server_max_window_bits=x",
+        };
+        for (const char* v : bad) {
+            INFO(v);
+            auto r = parse_deflate_response(headers_with(v), offer);
+            REQUIRE(r.status == DeflateResponse::Status::Malformed);
+        }
+    }
+
+    SECTION("a window-bits parameter without a value is invalid in a response") {
+        // Only an OFFER may carry client_max_window_bits valueless.
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits"), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("a value on a parameter that takes none is invalid") {
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_no_context_takeover=1"), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("duplicate parameters are invalid") {
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=12; "
+                         "server_max_window_bits=12"),
+            offer);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("accepting the extension twice is invalid") {
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate, permessage-deflate"), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("an unknown parameter is invalid") {
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; some_future_parameter=1"), offer);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("a window larger than the offered one is invalid") {
+        DeflateOptions o;
+        o.server_max_window_bits = 10;
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=12"), o);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+    }
+
+    SECTION("a 256-byte send window is refused: zlib promotes it to 512") {
+        // Offering 9 lets a server answer 8, which the compressor cannot honour
+        // (deflate.c promotes windowBits 8 to 9), so the handshake must fail
+        // rather than silently emit back-references the peer cannot resolve.
+        DeflateOptions o;
+        o.client_max_window_bits = 9;
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; client_max_window_bits=8"), o);
+        REQUIRE(r.status == DeflateResponse::Status::Malformed);
+    }
+}
+
+TEST_CASE("permessage-deflate constraints: acceptable range and hard constraints",
+          "[websocket][deflate][negotiation]") {
+    auto headers_with = [](const char* v) {
+        Headers h;
+        h.set("Sec-WebSocket-Extensions", v);
+        return h;
+    };
+    const DeflateOptions offer;
+
+    SECTION("a result inside the range passes") {
+        DeflateConstraints c;
+        c.max_server_window_bits = 12;
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=12"), offer);
+        REQUIRE(validate_deflate_constraints(r, c));
+    }
+
+    SECTION("silence means 15, so a 12-bit maximum rejects a bare accept") {
+        // The agreed value is 15 even though no parameter was sent: applying
+        // the bound to the parameter rather than to the result would let the
+        // widest possible window through the narrowest constraint.
+        DeflateConstraints c;
+        c.max_server_window_bits = 12;
+        auto r = parse_deflate_response(headers_with("permessage-deflate"), offer);
+        auto v = validate_deflate_constraints(r, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionNegotiationFailed);
+    }
+
+    SECTION("the receive direction is bounded below as well") {
+        DeflateConstraints c;
+        c.min_server_window_bits = 12;
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=10"), offer);
+        auto v = validate_deflate_constraints(r, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionNegotiationFailed);
+    }
+
+    SECTION("the send window is checked too") {
+        DeflateOptions o;
+        o.client_max_window_bits = 12;
+        DeflateConstraints c;
+        c.max_client_window_bits = 10;
+        auto r = parse_deflate_response(
+            headers_with("permessage-deflate; client_max_window_bits=12"), o);
+        REQUIRE(!validate_deflate_constraints(r, c));
+    }
+
+    SECTION("requiring no_context_takeover rejects a server that keeps its context") {
+        DeflateConstraints c;
+        c.require_server_no_context_takeover = true;
+
+        auto keeps = parse_deflate_response(headers_with("permessage-deflate"), offer);
+        auto v = validate_deflate_constraints(keeps, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionNegotiationFailed);
+
+        auto resets = parse_deflate_response(
+            headers_with("permessage-deflate; server_no_context_takeover"), offer);
+        REQUIRE(validate_deflate_constraints(resets, c));
+    }
+
+    SECTION("forbidding no_context_takeover rejects it when the server returns it") {
+        DeflateConstraints c;
+        c.forbid_server_no_context_takeover = true;
+
+        auto resets = parse_deflate_response(
+            headers_with("permessage-deflate; server_no_context_takeover"), offer);
+        REQUIRE(!validate_deflate_constraints(resets, c));
+
+        auto keeps = parse_deflate_response(headers_with("permessage-deflate"), offer);
+        REQUIRE(validate_deflate_constraints(keeps, c));
+    }
+
+    SECTION("forbidding a parameter rejects its presence even with a legal value") {
+        DeflateConstraints c;
+        c.forbid_server_max_window_bits = true;
+
+        auto explicit15 = parse_deflate_response(
+            headers_with("permessage-deflate; server_max_window_bits=15"), offer);
+        REQUIRE(!validate_deflate_constraints(explicit15, c));
+
+        // Absence is fine: 15 by default, and nothing was put on the wire.
+        auto omitted = parse_deflate_response(headers_with("permessage-deflate"), offer);
+        REQUIRE(validate_deflate_constraints(omitted, c));
+    }
+
+    SECTION("a declined extension is never a constraint violation") {
+        // "Not accepted" and "accepted but unacceptable" must stay distinct:
+        // the first continues uncompressed, the second fails the handshake.
+        DeflateConstraints c;
+        c.max_server_window_bits = 12;
+        c.require_server_no_context_takeover = true;
+
+        auto declined = parse_deflate_response(Headers{}, offer);
+        REQUIRE(declined.status == DeflateResponse::Status::NotPresent);
+        REQUIRE(validate_deflate_constraints(declined, c));
+    }
+}
+
+TEST_CASE("permessage-deflate local configuration is rejected before the handshake",
+          "[websocket][deflate][negotiation]") {
+    DeflateOptions o;
+    DeflateConstraints c;
+
+    SECTION("the default configuration is valid") {
+        REQUIRE(validate_deflate_local_config(o, c));
+    }
+
+    SECTION("contradictory bounds are a local error") {
+        c.min_server_window_bits = 12;
+        c.max_server_window_bits = 10;
+        auto v = validate_deflate_local_config(o, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionUnsupportedLocalConfig);
+    }
+
+    SECTION("a bound outside 8..15 is a local error") {
+        c.max_client_window_bits = 20;
+        auto v = validate_deflate_local_config(o, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionUnsupportedLocalConfig);
+    }
+
+    SECTION("requiring and forbidding the same thing is a local error") {
+        c.require_server_no_context_takeover = true;
+        c.forbid_server_no_context_takeover = true;
+        REQUIRE(!validate_deflate_local_config(o, c));
+    }
+
+    SECTION("a 256-byte send window cannot be offered") {
+        o.client_max_window_bits = 8;
+        auto v = validate_deflate_local_config(o, c);
+        REQUIRE(!v);
+        CHECK(v.error().code() == ErrorCode::WsCompressionUnsupportedLocalConfig);
+    }
+
+    SECTION("a 256-byte receive window can be offered") {
+        // The decompressor handles window bits 8; only the compressor cannot.
+        o.server_max_window_bits = 8;
+        REQUIRE(validate_deflate_local_config(o, c));
+    }
+}

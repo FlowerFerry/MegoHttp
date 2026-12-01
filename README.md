@@ -322,6 +322,37 @@ attributed proportionally across its frames and the last frame takes the
 rounding remainder; bytes zlib has consumed but not yet emitted are excluded
 from the raw gauge.
 
+permessage-deflate is configured in three layers, and the difference matters.
+`DeflateOptions` is what you ASK for; `DeflateConstraints` is what you ACCEPT:
+
+```cpp
+megohttp::WebSocketOptions ws_opts;
+ws_opts.enable_deflate = true;
+
+// 1. Preference -- what goes into the offer. 15 is the RFC 7692 default and is
+//    expressed by omitting the parameter; 0 means "never offer this one".
+ws_opts.deflate.server_max_window_bits = 12;   // ask the server for a 4 KiB window
+
+// 2. Acceptable range -- inclusive bounds on the AGREED values, 0 = unbounded.
+//    Silence means 15, so max = 12 also rejects a server that says nothing.
+ws_opts.deflate_constraints.max_server_window_bits = 12;
+ws_opts.deflate_constraints.min_server_window_bits = 9;
+
+// 3. Hard constraints -- structural facts about the result.
+ws_opts.deflate_constraints.require_server_no_context_takeover = true;  // bound receive memory
+ws_opts.deflate_constraints.forbid_server_max_window_bits = false;      // true: reject it even when legal
+```
+
+A server that declines the extension is not a failure: the session continues
+uncompressed. A server that accepts it but violates the range or a hard
+constraint fails the handshake with `WsCompressionNegotiationFailed` (never
+silently downgraded). A self-contradictory local policy — `min > max`, a bound
+outside 8..15, `require_*_takeover` with `forbid_*_takeover`, or a 256-byte
+window for the send direction (zlib promotes it to 512) — is refused before the
+offer is written, with `WsCompressionUnsupportedLocalConfig`.
+`parse_deflate_response()` and `validate_deflate_constraints()` expose the same
+checks for code that does its own negotiation.
+
 WebSocket incremental receive (once set, `on_message` is not called; returning
 false from `data` requests a pause):
 

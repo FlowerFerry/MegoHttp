@@ -32,6 +32,20 @@ struct DeflateOptions {
     bool client_no_context_takeover = false;
 };
 
+// Whether the offer built from `options` carries each window-bits parameter.
+// RFC 7692: absence of a window-bits parameter means 15, so 15 is expressed by
+// omitting it; 8..14 is expressed with that value; 0 means "never offer this
+// parameter", which is how a caller refuses to let the peer shrink that
+// direction's window. One definition, used by both the offer builder and the
+// response validator, so they can never disagree about what was asked for.
+inline bool deflate_offer_has_server_max_window_bits(const DeflateOptions& o) noexcept {
+    return o.server_max_window_bits > 0 && o.server_max_window_bits < 15;
+}
+
+inline bool deflate_offer_has_client_max_window_bits(const DeflateOptions& o) noexcept {
+    return o.client_max_window_bits > 0 && o.client_max_window_bits < 15;
+}
+
 // Negotiated parameters after handshake
 struct DeflateNegotiated {
     bool enabled = false;
@@ -39,6 +53,74 @@ struct DeflateNegotiated {
     int client_window_bits = 15;
     bool server_no_context_takeover = false;
     bool client_no_context_takeover = false;
+};
+
+// Caller-side acceptance policy for ONE negotiation result (task book 6.6 and
+// 12.1A, RFC 7692 section 7.1). Three layers, weakest to strongest:
+//
+//   preference        DeflateOptions above. What the client ASKS for in the
+//                     offer. The server may legally answer differently and
+//                     that is not an error.
+//   acceptable range  the *_window_bits bounds here. The numeric result the
+//                     application is willing to run with. Outside the bounds
+//                     -> handshake fails with WsCompressionNegotiationFailed.
+//   hard constraint   the require_/forbid_ flags here. Structural facts about
+//                     the accepted configuration. A violation also fails the
+//                     handshake, and the message names the constraint.
+//
+// Direction naming follows RFC 7692: client_* is the client's SEND direction
+// (we compress), server_* is the client's RECEIVE direction (we decompress).
+// The receive direction is the one that costs this client memory for a peer
+// that may pick any legal window, so it is the one worth constraining.
+//
+// A bound of 0 means "no bound on that side"; any non-zero bound must be
+// 8..15. Bounds apply to the AGREED values, including the RFC default of 15
+// when the server omits the parameter: max_server_window_bits = 12 therefore
+// rejects a response that says nothing, because silence means 15.
+struct DeflateConstraints {
+    int min_server_window_bits = 0;   // receive direction, inclusive
+    int max_server_window_bits = 0;
+    int min_client_window_bits = 0;   // send direction, inclusive
+    int max_client_window_bits = 0;
+
+    // Receiving with context takeover keeps the LZ77 window alive across
+    // messages; refusing it bounds the per-connection decompression memory.
+    bool require_server_no_context_takeover = false;
+    // The opposite policy, kept separate so "I do not care" (both false) is
+    // distinguishable from "must be absent" (forbid).
+    bool forbid_server_no_context_takeover = false;
+
+    // Reject the result if the server put these parameters in the response at
+    // all, even with a legal value. RFC 7692 lets a server return either
+    // parameter without being asked, so an application that needs a stable
+    // window may prefer to refuse the negotiation. server_max_window_bits is
+    // the one a compliant server sends most often, so forbidding it is a real
+    // option rather than a curiosity.
+    bool forbid_server_max_window_bits = false;
+    bool forbid_client_max_window_bits = false;
+};
+
+// Outcome of parsing one server response (task book 12.1A: the three cases
+// must stay distinguishable).
+//
+//   NotPresent  the server did not return the extension -> continue
+//               UNCOMPRESSED. This is legal and is NOT a failure.
+//   Accepted    the server accepted it with parameters that pass RFC 7692.
+//               Caller constraints are checked separately.
+//   Malformed   the response breaks RFC 7692 -> the handshake must fail with
+//               WsCompressionNegotiationFailed, not "extension declined".
+struct DeflateResponse {
+    enum class Status { NotPresent, Accepted, Malformed };
+
+    Status status = Status::NotPresent;
+    DeflateNegotiated agreed{};
+    // Whether each window-bits parameter actually appeared. The agreed values
+    // cannot express that: an explicit "server_max_window_bits=15" and an
+    // omitted parameter both mean 15, but only the first is inspectable.
+    bool server_max_window_bits_present = false;
+    bool client_max_window_bits_present = false;
+    // Why the response was Malformed; empty otherwise.
+    string error{};
 };
 
 // Everything below needs zlib, so it exists only when the feature is compiled
@@ -53,6 +135,38 @@ struct DeflateNegotiated {
 // Parse Sec-WebSocket-Extensions header for permessage-deflate offers
 // Returns nullopt if not offered or malformed
 std::optional<DeflateOptions> parse_deflate_offer(const Headers& headers);
+
+// Parse and RFC-7692-validate a server's response against the offer this
+// client sent. This is the strict opposite-number of parse_deflate_offer: the
+// offer parser is deliberately lenient (a peer may send anything, the server
+// decides), while a client MUST fail the connection on a response that is not
+// something it asked for and can honour (RFC 7692 section 7.1):
+//
+//   - an extension parameter not defined for a response
+//   - an extension parameter with an invalid value (range, leading zero,
+//     a value on a parameter that takes none, a missing value on one that
+//     requires it)
+//   - the same parameter twice, or the extension entry twice
+//   - client_max_window_bits when the offer did not include it, or a window
+//     value larger than the offered one
+//
+// `offer` is the same DeflateOptions used to build the offer; the function
+// derives which parameters were offered exactly as the offer builder does.
+DeflateResponse parse_deflate_response(const Headers& headers,
+                                       const DeflateOptions& offer);
+
+// Check an accepted negotiation result against the caller's policy.
+// Returns Error{WsCompressionNegotiationFailed} naming the violated bound or
+// constraint; a NotPresent response passes (nothing was agreed).
+VoidResult validate_deflate_constraints(const DeflateResponse& response,
+                                        const DeflateConstraints& constraints);
+
+// Reject a self-contradictory local configuration before anything goes on the
+// wire (task book 12.1A: an unsupported local window configuration must be
+// refused before the handshake, not discovered after a reply arrives).
+// Returns Error{WsCompressionUnsupportedLocalConfig}.
+VoidResult validate_deflate_local_config(const DeflateOptions& options,
+                                         const DeflateConstraints& constraints);
 
 // Build Sec-WebSocket-Extensions response header from negotiated parameters
 string build_deflate_response(const DeflateNegotiated& params);

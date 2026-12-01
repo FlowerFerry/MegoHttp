@@ -391,7 +391,13 @@ namespace {
         }
 
         ~SessionFixture() {
-            if (session) session->terminate();
+            // terminate() must run ON the loop thread. From the test thread it
+            // only POSTS the socket close; if the executor is torn down right
+            // after, that posted close can be discarded, leaving the client
+            // socket open. The fixture's server thread is blocked in recv() on
+            // its end, so WsEchoServer::stop() would then join forever and the
+            // suite would hang instead of reporting the failed case.
+            if (session) on_loop([this] { session->terminate(); });
 #if MGHTTP_BACKEND_LIBUV
             if (auto e = std::dynamic_pointer_cast<libuv_backend::UvExecutor>(exec)) e->shutdown();
 #else
@@ -828,6 +834,104 @@ TEST_CASE("ws session continues uncompressed when the server declines deflate",
     const auto f = srv.client_frames();
     REQUIRE(f.size() >= 2);
     CHECK((f[0] & 0x40) == 0);  // RSV1 must stay clear
+}
+
+TEST_CASE("ws session fails the handshake when a deflate constraint is violated",
+          "[websocket][session][deflate]") {
+    // Task book 6.6: "扩展被接受但违反调用方明确配置的强制约束时，必须使握手失败".
+    // A server that accepted the extension and chose a window this client ruled
+    // out must NOT be downgraded to "continue uncompressed": the peer is
+    // already compressing with a window the caller refused.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate; server_max_window_bits=15");
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.deflate_constraints.max_server_window_bits = 12;   // 15 is unacceptable
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error& e) { open_err = e; opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    REQUIRE(open_err);
+    // The failure must name the negotiation, not collapse into WsHandshakeFailed:
+    // a caller has to tell "the server declined deflate" (fine) from "the server
+    // accepted something I refuse" (fatal).
+    CHECK(open_err.code() == ErrorCode::WsCompressionNegotiationFailed);
+    CHECK(!fx.session->negotiated_deflate().enabled);
+    CHECK(fx.session->state() != WebSocketState::Open);
+}
+
+TEST_CASE("ws session accepts the same answer when the constraint admits it",
+          "[websocket][session][deflate]") {
+    // The control case for the test above: identical server answer, only the
+    // constraint differs, so a failure there cannot be blamed on the fixture.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+    srv.accept_deflate("permessage-deflate; server_max_window_bits=15");
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.deflate_constraints.max_server_window_bits = 15;
+    opts.deflate_constraints.require_server_no_context_takeover = false;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error& e) { open_err = e; opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    REQUIRE(!open_err);
+    CHECK(fx.session->negotiated_deflate().enabled);
+    CHECK(fx.session->negotiated_deflate().server_window_bits == 15);
+}
+
+TEST_CASE("ws session refuses a self-contradictory deflate policy before sending",
+          "[websocket][session][deflate]") {
+    // Task book 12.1A: an unsupported local window configuration must be
+    // rejected before the handshake goes out, so the peer never sees an offer
+    // this client cannot judge.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    WebSocketOptions opts;
+    opts.enable_deflate = true;
+    opts.deflate_constraints.min_server_window_bits = 12;
+    opts.deflate_constraints.max_server_window_bits = 10;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error& e) { open_err = e; opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    REQUIRE(open_err);
+    CHECK(open_err.code() == ErrorCode::WsCompressionUnsupportedLocalConfig);
+    CHECK(srv.request_head().empty());   // nothing reached the wire
 }
 
 TEST_CASE("ws session rejects a compressed frame without negotiation",
