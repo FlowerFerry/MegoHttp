@@ -1423,6 +1423,50 @@ TEST_CASE("ws session refuses to send when max_frame_size cannot carry a frame",
     CHECK(srv.client_frames().empty());
 }
 
+TEST_CASE("ws session uses the largest payload a large frame limit allows",
+          "[websocket][session][r02]") {
+    // 65544: the 16-bit length field can still carry 65535 bytes (8 + 65535 =
+    // 65543), so a 65535-byte message must go out as ONE frame. Only above
+    // 65545 does the 64-bit length field become necessary.
+    sock_init();
+    WsEchoServer srv;
+    REQUIRE(srv.start());
+
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+
+    std::atomic<bool> opened{false};
+    std::atomic<bool> sent{false};
+    Error send_err;
+    WebSocketOptions opts;
+    opts.max_frame_size = 65544;
+    opts.max_send_queue_bytes = 135000;
+
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{},
+                          [&](const Error&) { opened.store(true); });
+    });
+    REQUIRE(wait_until([&] { return opened.load(); }));
+
+    fx.on_loop([&] {
+        fx.session->send_binary(std::vector<uint8_t>(65535, 0x7a), [&](const Error& e) {
+            send_err = e;
+            sent.store(true);
+        });
+    });
+    REQUIRE(wait_until([&] { return sent.load(); }));
+    INFO("send error code=" << static_cast<int>(send_err.code())
+         << " msg=" << send_err.message().c_str());
+    REQUIRE(!send_err);
+
+    REQUIRE(wait_until([&] { return srv.client_frames().size() >= 65543; }));
+    const auto frames = parse_client_frames(srv.client_frames());
+    REQUIRE(frames.size() == 1);
+    CHECK(frames[0].payload.size() == 65535);
+    CHECK(srv.client_frames().size() == 65543);   // 8-byte header + payload
+}
+
 TEST_CASE("ws session sends a frame exactly at max_frame_size",
           "[websocket][session][r02]") {
     // 2-byte header + 4-byte mask + 1 payload byte = 7 bytes: exactly the limit.

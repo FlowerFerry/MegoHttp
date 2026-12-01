@@ -611,9 +611,14 @@ namespace megohttp {
             best = (std::min)(opts_.max_frame_size - 6, static_cast<size_t>(125));
         }
         if (opts_.max_frame_size > 8) {
-            // 16-bit length field: 126..65535.
+            // 16-bit length field: 126..65535. A limit just above the largest
+            // 16-bit frame (8 + 65535) still carries 65535 bytes, so cap the
+            // candidate at the field's range instead of dropping it and falling
+            // back to the 7-bit branch's 125.
             const size_t with16 = opts_.max_frame_size - 8;
-            if (with16 >= 126 && with16 <= 0xFFFF) best = (std::max)(best, with16);
+            if (with16 >= 126) {
+                best = (std::max)(best, (std::min)(with16, static_cast<size_t>(0xFFFF)));
+            }
         }
         if (opts_.max_frame_size > 10) {
             // 64-bit length field: 65536+.
