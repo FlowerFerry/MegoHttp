@@ -521,6 +521,23 @@ namespace megohttp {
                                 "frame exceeded max_frame_size");
                 }
 
+                // The MESSAGE limit is decided here, from the length
+                // field, not after the payload is buffered: with the
+                // frame limit disabled a peer could otherwise make us
+                // buffer an arbitrarily large frame before the check fires.
+                if (!ws_is_control_opcode(op) && limits_.max_message_bytes > 0) {
+                    const size_t already =
+                        !in_message_ ? 0
+                                     : (cbs_.wants_incremental_messages()
+                                            ? incremental_message_bytes_
+                                            : message_.size());
+                    if (already >= limits_.max_message_bytes ||
+                        len > limits_.max_message_bytes - already) {
+                        return fail(ErrorCode::WsMessageTooLarge,
+                                    "message exceeded the wire message limit");
+                    }
+                }
+
                 if (avail < header + len) return VoidResult{};
 
                 WsFrame frame;

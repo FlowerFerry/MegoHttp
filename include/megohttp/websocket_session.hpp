@@ -91,14 +91,19 @@ namespace megohttp {
         // initialiser after it.
         DeflateConstraints deflate_constraints{};
 
-        // Inbound message limits, each counting a DIFFERENT thing. 0 in either
+        // Inbound message limits, each counting a DIFFERENT thing, plus the
+        // frame limit that also bounds what this session encodes. 0 in either
         // message limit means "inherit max_message_size", which is how a caller
         // that only sets the legacy field keeps its old behaviour; 0 in
         // max_message_size itself means unlimited.
         //
         //   max_message_size          inbound DECODED bytes, and outbound raw
         //                             bytes per message (legacy field)
-        //   max_frame_size            wire FRAME bytes: header + mask + payload
+        //   max_frame_size            wire FRAME bytes: header + mask + payload.
+        //                             Bounds inbound frames AND every frame this
+        //                             session encodes (ping/pong/close included);
+        //                             a limit too small for header+mask+payload
+        //                             makes the send fail with WsFrameTooLarge.
         //   max_wire_message_size     wire MESSAGE bytes: the sum of frame
         //                             PAYLOADS, no headers or mask. For a
         //                             compressed message this is the compressed

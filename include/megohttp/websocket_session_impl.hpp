@@ -600,12 +600,27 @@ namespace megohttp {
     // -----------------------------------------------------------------------
 
     inline size_t WebSocketSession::max_fragment_payload() const {
-        // max_frame_size counts the whole wire frame (2..10 byte length field +
-        // 4-byte mask + payload). 14 is the worst-case fixed overhead.
+        // max_frame_size counts the whole wire frame: 2-byte base header +
+        // 4-byte mask + the extended-length field the payload size needs +
+        // payload. Take the longest payload that still fits; 0 means the limit
+        // cannot carry any payload at all.
         if (opts_.max_frame_size == 0) return static_cast<size_t>(-1);
-        const size_t overhead = 14;
-        if (opts_.max_frame_size <= overhead) return 1;
-        return opts_.max_frame_size - overhead;
+        size_t best = 0;
+        if (opts_.max_frame_size > 6) {
+            // 7-bit length field: payload <= 125.
+            best = (std::min)(opts_.max_frame_size - 6, static_cast<size_t>(125));
+        }
+        if (opts_.max_frame_size > 8) {
+            // 16-bit length field: 126..65535.
+            const size_t with16 = opts_.max_frame_size - 8;
+            if (with16 >= 126 && with16 <= 0xFFFF) best = (std::max)(best, with16);
+        }
+        if (opts_.max_frame_size > 10) {
+            // 64-bit length field: 65536+.
+            const size_t with64 = opts_.max_frame_size - 10;
+            if (with64 > 0xFFFF) best = (std::max)(best, with64);
+        }
+        return best;
     }
 
     inline bool WebSocketSession::queue_has_capacity_locked(size_t raw_bytes,
@@ -629,6 +644,15 @@ namespace megohttp {
         if (state() != WebSocketState::Open && state() != WebSocketState::Closing) {
             return Error{ErrorCode::WsNotOpen, ErrorPhase::TargetProtocol,
                          string("WebSocket session is not open")};
+        }
+
+        // A single-frame send must obey max_frame_size too: 2-byte header +
+        // 4-byte mask + payload (control payloads are <= 125, so the length
+        // field is always the 7-bit form).
+        if (opts_.max_frame_size != 0 &&
+            (opts_.max_frame_size < 6 || size > opts_.max_frame_size - 6)) {
+            return Error{ErrorCode::WsFrameTooLarge, ErrorPhase::TargetProtocol,
+                         string("max_frame_size cannot carry this frame")};
         }
 
         byte_buffer frame;
@@ -655,6 +679,22 @@ namespace megohttp {
         const bool control = ws_is_control_opcode(first_opcode);
         const size_t max_payload = control ? size : max_fragment_payload();
 
+        // Every encoded frame carries a 2-byte header and a 4-byte mask, so a
+        // too-small max_frame_size makes the payload unsendable. Refuse here
+        // rather than emit a frame that breaks the configured limit.
+        if (opts_.max_frame_size != 0) {
+            const size_t empty_frame = 6;
+            const bool cannot_frame =
+                control ? (opts_.max_frame_size < empty_frame ||
+                           size > opts_.max_frame_size - empty_frame)
+                        : (size == 0 ? opts_.max_frame_size < empty_frame
+                                     : max_payload == 0);
+            if (cannot_frame) {
+                return Error{ErrorCode::WsFrameTooLarge, ErrorPhase::TargetProtocol,
+                             string("max_frame_size cannot carry a frame")};
+            }
+        }
+
         struct Fragment {
             size_t offset;
             size_t length;
@@ -663,7 +703,7 @@ namespace megohttp {
             bool rsv1;
         };
         std::vector<Fragment> plan;
-        if (size == 0 || max_payload == 0) {
+        if (size == 0) {
             plan.push_back(Fragment{0, size, first_opcode, fin, rsv1 && !control});
         } else {
             size_t offset = 0;

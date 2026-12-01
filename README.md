@@ -382,9 +382,13 @@ default to `0`, which inherits `max_message_size`):
   max_message_size          legacy: inbound decoded bytes, outbound raw bytes
 
 All three limits are inclusive (a frame or message of exactly the limit is
-accepted), and the frame limit covers control frames too. A compressed message
-may be tiny on the wire and still be refused for its decoded size, and the
-reverse.
+accepted), and the frame limit covers control frames too - inbound and
+outbound: a frame we encode is 2-byte header + 4-byte mask + payload, and a
+`max_frame_size` too small to hold one makes the send fail with
+`WsFrameTooLarge`. The wire message limit is checked from the length field
+before the payload is buffered, so an oversized frame is refused instead of
+being read into memory first. A compressed message may be tiny on the wire and
+still be refused for its decoded size, and the reverse.
 
 WebSocket incremental receive (once set, `on_message` is not called; returning
 false from `data` requests a pause):
