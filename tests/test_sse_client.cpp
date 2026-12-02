@@ -139,8 +139,7 @@ TEST_CASE("Client delivers SSE events through set_sse_callback", "[sse][client]"
     TinySseServer srv("event: update\ndata: hello\n\n"
                       "data: world\n\n");
     if (!srv.start()) {
-        std::printf("SKIP: could not start SSE server\n");
-        return;
+        SKIP("could not start SSE server");
     }
 
     Client cli;
@@ -183,8 +182,7 @@ TEST_CASE("Client delivers SSE events through set_sse_callback", "[sse][client]"
 TEST_CASE("Client SSE survives gzipped content-encoding", "[sse][client]") {
     init_winsock();
 #if !MEGOHTTP_HAS_GZIP
-    std::printf("SKIP: gzip not compiled\n");
-    return;
+    SKIP("gzip not compiled");
 #else
     // Build a gzipped SSE body at compile time is too heavy; just verify the
     // Content-Type check rejects non-SSE types. The actual gzip+SSE combo is
@@ -336,8 +334,7 @@ TEST_CASE("SSE is accepted when the Content-Type carries a charset parameter",
                       "data: two\n\n",
                       "text/event-stream; charset=utf-8");
     if (!srv.start()) {
-        std::printf("SKIP: could not start SSE server\n");
-        return;
+        SKIP("could not start SSE server");
     }
 
     Client cli;
@@ -377,8 +374,7 @@ TEST_CASE("Client SSE flow can start paused before the first event",
     init_winsock();
     TinySseServer srv("data: one\n\ndata: two\n\n");
     if (!srv.start()) {
-        std::printf("SKIP: could not start SSE server\n");
-        return;
+        SKIP("could not start SSE server");
     }
 
     Client cli;
@@ -426,8 +422,7 @@ TEST_CASE("Client SSE flow pauses delivery and resume drains the rest",
     init_winsock();
     TinySseServer srv("data: one\n\ndata: two\n\n");
     if (!srv.start()) {
-        std::printf("SKIP: could not start SSE server\n");
-        return;
+        SKIP("could not start SSE server");
     }
 
     Client cli;

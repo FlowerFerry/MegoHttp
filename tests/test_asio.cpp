@@ -266,8 +266,7 @@ private:
 TEST_CASE("tcp echo", "[asio]") {
     AsioEchoServer server;
     if (!server.start()) {
-        std::printf("SKIP: could not start the local echo server\n");
-        return;
+        SKIP("could not start the local echo server");
     }
 
     auto ex = AsioExecutor::create_internal();
@@ -356,8 +355,7 @@ TEST_CASE("tcp connect refused", "[asio]") {
 TEST_CASE("connect race", "[asio]") {
     AsioEchoServer server;
     if (!server.start()) {
-        std::printf("SKIP: could not start the local echo server\n");
-        return;
+        SKIP("could not start the local echo server");
     }
     auto ex = AsioExecutor::create_internal();
     CHECK(ex != nullptr);
@@ -471,8 +469,7 @@ TEST_CASE("destructor closes the socket on the strand, not the caller thread",
           "[asio][transport]") {
     AsioEchoServer server;
     if (!server.start()) {
-        std::printf("SKIP: could not start the local echo server\n");
-        return;
+        SKIP("could not start the local echo server");
     }
 
     auto ex = AsioExecutor::create_internal();
@@ -523,8 +520,7 @@ TEST_CASE("destructor after executor shutdown still closes the socket",
           "[asio][transport]") {
     AsioEchoServer server;
     if (!server.start()) {
-        std::printf("SKIP: could not start the local echo server\n");
-        return;
+        SKIP("could not start the local echo server");
     }
 
     auto ex = AsioExecutor::create_internal();

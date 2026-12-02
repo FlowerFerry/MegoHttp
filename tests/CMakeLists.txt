@@ -38,7 +38,6 @@ set(MGHTTP_TEST_SOURCES
     test_fuzz_parsers.cpp
     test_tls_stream.cpp
     test_client_tls.cpp
-    test_tls_layering.cpp
     test_tls_trust.cpp
     test_connection_pool.cpp
     test_client_pool.cpp
@@ -57,6 +56,13 @@ set(MGHTTP_TEST_SOURCES
 # queries over it, so it needs the full DoT implementation available.
 if(MGHTTP_ENABLE_DOT AND NOT MGHTTP_TLS_NONE)
     list(APPEND MGHTTP_TEST_SOURCES test_resolver_dot.cpp)
+endif()
+
+# TLS layering nests two TLS sessions, so it cannot even include tls_stream.hpp
+# without a backend. Configuration-pruned instead of a placeholder SUCCEED case
+# that would be counted as a passing test.
+if(NOT MGHTTP_TLS_NONE)
+    list(APPEND MGHTTP_TEST_SOURCES test_tls_layering.cpp)
 endif()
 
 # DoH tests: the resolver drives a real HTTPS request to a local DoH server.

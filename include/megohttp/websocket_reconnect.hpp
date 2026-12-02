@@ -93,6 +93,10 @@ namespace megohttp {
         void on_message(MessageCallback cb);
         void on_close(CloseCallback cb);
         void on_error(ErrorCallback cb);
+        // Terminal event for the logical session, delivered at most once.
+        // Subscribing after the session already ended is not a lost update:
+        // start() connects synchronously, so the outcome is replayed on the
+        // registering thread instead of being dropped.
         void on_session_end(SessionEndCallback cb);
         void set_reconnect_events(ReconnectEvents events);
 
@@ -193,6 +197,14 @@ namespace megohttp {
         CloseCallback close_cb_;
         ErrorCallback error_cb_;
         SessionEndCallback end_cb_;
+        // Terminal-outcome replay. start() begins connecting immediately, so a
+        // caller that subscribes with on_session_end() right after start() (or
+        // after Client::open_websocket()) can race a failure that completed
+        // before the subscription landed. The outcome is kept here and handed
+        // to the first late subscriber instead of being dropped.
+        bool finished_{false};             // guarded by mutex_
+        bool terminal_pending_{false};     // guarded by mutex_
+        std::shared_ptr<Error> terminal_;  // guarded by mutex_; null = clean end
         ReconnectEvents events_;
 
         std::atomic<bool> receive_paused_{false};

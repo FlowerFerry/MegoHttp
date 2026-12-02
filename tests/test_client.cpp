@@ -746,8 +746,7 @@ private:
 TEST_CASE("get ok", "[client]") {
     TinyHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local HTTP server\n");
-        return;
+        SKIP("could not start the local HTTP server");
     }
 
     ClientOptions opts;
@@ -780,8 +779,7 @@ TEST_CASE("get ok", "[client]") {
 TEST_CASE("get cancel", "[client]") {
     TinyHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local HTTP server\n");
-        return;
+        SKIP("could not start the local HTTP server");
     }
 
     ClientOptions opts;
@@ -830,8 +828,7 @@ TEST_CASE("client shutdown", "[client]") {
 TEST_CASE("post sends body", "[client]") {
     TinyHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local HTTP server\n");
-        return;
+        SKIP("could not start the local HTTP server");
     }
 
     ClientOptions opts;
@@ -946,8 +943,7 @@ TEST_CASE("recv timeout fires when the server never responds", "[client][timeout
     // Server accepts and then stays silent, so only recv_timeout can end it.
     TinysilentServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the silent server\n");
-        return;
+        SKIP("could not start the silent server");
     }
 
     ClientOptions o;
@@ -978,8 +974,7 @@ TEST_CASE("send_timeout bounds the 100-continue wait",
     // send_timeout instead of hanging forever.
     TinysilentServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the silent server\n");
-        return;
+        SKIP("could not start the silent server");
     }
 
     ClientOptions o;
@@ -1015,8 +1010,7 @@ TEST_CASE("recv_timeout is idle, not a whole-response deadline",
     // survive because every arriving chunk resets the interval.
     PacedHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the paced server\n");
-        return;
+        SKIP("could not start the paced server");
     }
 
     ClientOptions o;
@@ -1704,8 +1698,7 @@ TEST_CASE("HEAD response with Content-Length completes without a body",
           "[client][method]") {
     TinyHeadServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local HEAD server\n");
-        return;
+        SKIP("could not start the local HEAD server");
     }
 
     // A short recv timeout: if the Client waited for the advertised 5 bytes this
@@ -1765,8 +1758,7 @@ TEST_CASE("the request line carries the exact path and query from the URL",
           "[client][request_target]") {
     TinyHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local server\n");
-        return;
+        SKIP("could not start the local server");
     }
 
     Client client;
@@ -1807,8 +1799,7 @@ TEST_CASE("repeated requests keep the request line intact",
           "[client][request_target][stress]") {
     TinyHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local server\n");
-        return;
+        SKIP("could not start the local server");
     }
 
     Client client;
@@ -1845,8 +1836,7 @@ TEST_CASE("repeated requests keep the request line intact",
 TEST_CASE("chunked trailers reach the caller", "[client][trailer]") {
     TinyChunkedServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local chunked server\n");
-        return;
+        SKIP("could not start the local chunked server");
     }
 
     Client client;
@@ -1891,8 +1881,7 @@ TEST_CASE("chunked trailers reach the caller", "[client][trailer]") {
 TEST_CASE("expect continue holds the body until 100 Continue", "[client][expect]") {
     TinyExpectServer srv;
     if (!srv.start(0)) {
-        std::printf("SKIP: could not start the local expect server\n");
-        return;
+        SKIP("could not start the local expect server");
     }
 
     ClientOptions o;
@@ -1934,8 +1923,7 @@ TEST_CASE("expect continue holds the body until 100 Continue", "[client][expect]
 TEST_CASE("expect continue with 417 does not send the body", "[client][expect]") {
     TinyExpectServer srv;
     if (!srv.start(1)) {
-        std::printf("SKIP: could not start the local expect server\n");
-        return;
+        SKIP("could not start the local expect server");
     }
 
     ClientOptions o;
@@ -1979,8 +1967,7 @@ TEST_CASE("expect continue with 417 does not send the body", "[client][expect]")
 TEST_CASE("expect continue is off by default", "[client][expect]") {
     TinyExpectServer srv;
     if (!srv.start(0)) {
-        std::printf("SKIP: could not start the local expect server\n");
-        return;
+        SKIP("could not start the local expect server");
     }
 
     Client client;                       // default options
@@ -2014,8 +2001,7 @@ TEST_CASE("expect continue is off by default", "[client][expect]") {
 TEST_CASE("client runs on a caller-owned libuv loop", "[client][external]") {
     TinyHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local HTTP server\n");
-        return;
+        SKIP("could not start the local HTTP server");
     }
 
     // The caller owns the loop and drives it by hand, so the Client can never
@@ -2104,8 +2090,7 @@ TEST_CASE("client runs on a caller-owned libuv loop", "[client][external]") {
 TEST_CASE("client runs on a caller-owned io_context", "[client][external][asio]") {
     TinyHttpServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start the local HTTP server\n");
-        return;
+        SKIP("could not start the local HTTP server");
     }
 
     asio::io_context ioc;

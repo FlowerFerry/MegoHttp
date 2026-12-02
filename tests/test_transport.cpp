@@ -236,8 +236,7 @@ TEST_CASE("chained resolver", "[transport]") {
 TEST_CASE("tcp connect and echo", "[transport]") {
     EchoServer server;
     if (!server.start()) {
-        std::printf("SKIP: could not start the local echo server\n");
-        return;
+        SKIP("could not start the local echo server");
     }
 
     auto ex = UvExecutor::create_internal();
@@ -333,8 +332,7 @@ TEST_CASE("tcp connect refused", "[transport]") {
 TEST_CASE("connect race", "[transport]") {
     EchoServer server;
     if (!server.start()) {
-        std::printf("SKIP: could not start the local echo server\n");
-        return;
+        SKIP("could not start the local echo server");
     }
     auto ex = UvExecutor::create_internal();
     CHECK(ex != nullptr);

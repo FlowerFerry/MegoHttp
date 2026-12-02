@@ -171,16 +171,29 @@ TEST_CASE("wss is refused when built without a TLS backend",
 
     // A provider-level refusal never creates a session, so it is reported
     // through on_session_end (with a reason), not through on_open.
-    std::atomic<bool> done{false};
-    Error seen;
-    auto ws = cli.open_websocket(string("wss://127.0.0.1:1/"), wopt, policy);
-    ws->on_session_end([&](const Error* reason) {
-        if (reason) seen = *reason;
-        done.store(true);
-    });
-    REQUIRE(wait_until([&] { return done.load(); }, 5000));
-    CHECK(seen.code() == ErrorCode::TlsNotEnabled);
-    CHECK(seen.phase() == ErrorPhase::None);
+    //
+    // open_websocket() starts the first attempt synchronously and the refusal
+    // is delivered through the executor, so a caller that subscribes right
+    // after the call can race the terminal event. The library must replay it
+    // to the late subscriber; 200 iterations make a drop deterministic.
+    int received = 0;
+    for (int i = 0; i < 200; ++i) {
+        std::atomic<int> calls{0};
+        std::atomic<int> correct{0};
+        auto ws = cli.open_websocket(string("wss://127.0.0.1:1/"), wopt, policy);
+        ws->on_session_end([&](const Error* reason) {
+            calls.fetch_add(1);
+            if (reason && reason->code() == ErrorCode::TlsNotEnabled &&
+                reason->phase() == ErrorPhase::None) {
+                correct.fetch_add(1);
+            }
+        });
+        REQUIRE(wait_until([&] { return calls.load() > 0; }, 2000));
+        CHECK(calls.load() == 1);
+        CHECK(correct.load() == 1);
+        if (calls.load() == 1 && correct.load() == 1) ++received;
+    }
+    CHECK(received == 200);
     cli.shutdown();
 }
 
@@ -204,13 +217,10 @@ TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
 
     PyProcess proxy;
     if (!proxy.start("proxy_test_server.py", "--mode forward")) {
-        std::printf("SKIP: proxy_test_server.py unavailable\n");
-        return;
+        SKIP("proxy_test_server.py unavailable");
     }
     if (!proxy.await_ready()) {
-        std::printf("SKIP: proxy did not report READY (%s)\n",
-                    proxy.output().c_str());
-        return;
+        SKIP("proxy did not report READY (" << proxy.output() << ")");
     }
 
     PyProcess wss;
@@ -219,8 +229,7 @@ TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
     const std::string tls_args =
         std::string("--tls --certdir \"") + MEGOHTTP_TLS_FIXTURE_DIR + "\"";
     if (!wss.start("ws_deflate_server.py", tls_args) || !wss.await_ready()) {
-        std::printf("SKIP: ws_deflate_server.py (tls) unavailable\n");
-        return;
+        SKIP("ws_deflate_server.py (tls) unavailable");
     }
 
     ClientOptions opts;

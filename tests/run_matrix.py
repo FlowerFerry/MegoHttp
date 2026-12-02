@@ -9,6 +9,8 @@ Evidence rules (so a reviewer can re-check every number):
   * a suite with an unrecognised summary is an ERROR, not a pass;
   * a suite whose cases were all skipped is recorded as `all_skipped` so it is
     never counted as coverage;
+  * ANY skip -- a Catch2 skipped case or a leftover `SKIP:` printf -- fails the
+    suite and the sweep, and makes this script exit non-zero;
   * `_matrix.json` carries both the per-config aggregate and every suite's
     rc/assertions/cases/skipped/summary/log path.
 """
@@ -17,6 +19,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 def kill_process_tree(pid):
     if os.name == 'nt':
@@ -44,17 +47,57 @@ CONFIGS = [
     ('build_msvc_asio_tls_none_std', ''),
 ]
 
+# Optional filters, used when re-checking one configuration or when proving the
+# failure path: MGHTTP_MATRIX_CONFIGS=build_msvc, MGHTTP_MATRIX_JSON=_matrix_x.json.
+_only = os.environ.get('MGHTTP_MATRIX_CONFIGS', '').strip()
+if _only:
+    _wanted = {x.strip() for x in _only.split(',') if x.strip()}
+    CONFIGS = [c for c in CONFIGS if c[0] in _wanted]
+OUT_JSON = os.environ.get('MGHTTP_MATRIX_JSON') or os.path.join(R, '_matrix.json')
+
 SUMMARY = re.compile(r'\((\d+) assertions? in (\d+) test cases?\)')
 SKIPPED = re.compile(r'test cases:\s+(\d+) \|\s+(\d+) passed \|\s+(\d+) skipped')
 
 
+def list_registered_tests(name, subdir):
+    """Ask CMake which tests this configuration builds.
+
+    Globbing `test_*.exe` would also pick up a stale binary left behind by a
+    test that a later CMake change removed from the build, and running it would
+    report coverage the configuration no longer produces.
+    """
+    r = subprocess.run(
+        ['ctest', '--test-dir', os.path.join(R, name),
+         '-N', '--build-config', 'Release'],
+        capture_output=True, text=True, encoding='utf-8', errors='replace')
+    if r.returncode != 0:
+        return None
+    out = []
+    for t in re.findall(r'Test\s+#\d+:\s+(\S+)', r.stdout):
+        out.append((t, os.path.join(R, name, 'tests', subdir, t + '.exe')))
+    return out
+
+
 def run(name, subdir):
-    exes = sorted(glob.glob(os.path.join(R, name, 'tests', subdir, 'test_*.exe')))
+    listed = list_registered_tests(name, subdir)
+    if listed is None:
+        return {'name': name, 'suites': 0, 'assertions': 0, 'cases': 0,
+                'skipped': 0, 'all_skipped': [], 'partial_skips': [],
+                'fails': ['<ctest -N failed>'], 'suite_details': []}
     logdir = os.path.join(R, '_matrix_logs', name)
     os.makedirs(logdir, exist_ok=True)
     suites = []
-    for e in exes:
-        base = os.path.basename(e)
+    for tname, e in listed:
+        base = tname + '.exe'
+        if not os.path.isfile(e):
+            # Registered but not built: the build tree is inconsistent with
+            # the source; never silently drop the test.
+            suites.append({
+                'suite': base, 'rc': None, 'assertions': 0, 'cases': 0,
+                'skipped': 0, 'all_skipped': False, 'summary': '',
+                'log': '', 'known_summary': False, 'skip_markers': 0,
+            })
+            continue
         p = subprocess.Popen([e], cwd=os.path.dirname(e),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -96,9 +139,13 @@ def run(name, subdir):
             'summary': summary,
             'log': os.path.relpath(log_path, R).replace('\\', '/'),
             'known_summary': bool(m or sk or multi),
+            # A printf('SKIP: ...') return is not a Catch2 skip: it leaves the
+            # suite green and hides an unrun case. Count it and fail the suite.
+            'skip_markers': len(re.findall(r'(?m)^\s*SKIP:', out)),
         })
     fails = [s['suite'] for s in suites
-             if s['rc'] != 0 or not s['known_summary']]
+             if s['rc'] != 0 or not s['known_summary']
+             or s['skipped'] > 0 or s['skip_markers'] > 0]
     return {
         'name': name,
         'suites': len(suites),
@@ -106,6 +153,11 @@ def run(name, subdir):
         'cases': sum(s['cases'] for s in suites),
         'skipped': sum(s['skipped'] for s in suites),
         'all_skipped': [s['suite'] for s in suites if s['all_skipped']],
+        'partial_skips': [
+            s['suite'] for s in suites
+            if (s['skipped'] > 0 and s['skipped'] < max(s['cases'], 1))
+            or s['skip_markers'] > 0
+        ],
         'fails': fails,
         'suite_details': suites,
     }
@@ -121,6 +173,11 @@ for name, sub in CONFIGS:
     results.append(r)
     print({k: r[k] for k in ('name', 'suites', 'assertions', 'cases', 'skipped', 'fails')}, flush=True)
 
-with open(os.path.join(R, '_matrix.json'), 'w', encoding='utf-8') as f:
+with open(OUT_JSON, 'w', encoding='utf-8') as f:
     json.dump(results, f, indent=1)
+
+failed = [r['name'] for r in results if r.get('missing') or r.get('fails')]
+if failed:
+    print('MATRIX FAILED:', ', '.join(failed), flush=True)
+    sys.exit(1)
 print('DONE', flush=True)

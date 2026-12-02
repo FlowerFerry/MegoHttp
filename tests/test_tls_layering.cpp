@@ -8,14 +8,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#if MGHTTP_TLS_NONE
-
-// Without a TLS backend there is no layering to test.
-TEST_CASE("tls layering is unavailable without a TLS backend", "[tls]") {
-    SUCCEED("MGHTTP_TLS_NONE: layering tests are compiled out");
-}
-
-#else
+// Built only when a TLS backend exists (tests/CMakeLists.txt prunes it under
+// MGHTTP_TLS_NONE): a placeholder case here would count as a passing test.
 
 #include <megohttp/tls_stream.hpp>
 #include <megohttp/transport.hpp>
@@ -618,4 +612,3 @@ TEST_CASE("write on a closed stream is rejected", "[tls][cancel]") {
     CHECK(static_cast<ErrorCode>(write_code.load()) == ErrorCode::InvalidArgument);
 }
 
-#endif // MGHTTP_TLS_NONE

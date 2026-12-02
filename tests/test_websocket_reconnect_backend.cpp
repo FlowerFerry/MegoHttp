@@ -383,3 +383,88 @@ TEST_CASE("reconnecting ws: a stable connection decays the budget on virtual tim
     std::dynamic_pointer_cast<asio_backend::AsioExecutor>(exec)->shutdown();
 #endif
 }
+
+TEST_CASE("reconnecting ws: a session that ends before on_session_end() is subscribed still reports it",
+          "[websocket][reconnect][session-end]") {
+    // start() (and Client::open_websocket()) begins connecting synchronously:
+    // the provider may fail and the logical session may end before the caller
+    // has had any chance to subscribe. The terminal outcome must reach the
+    // first late subscriber. 1000 iterations mirror the audit probe -- with a
+    // dropped event this is deterministic, not a flake.
+    auto exec = make_executor();
+    REQUIRE(exec);
+
+    WsStreamProvider provider =
+        [](string, string,
+           std::function<void(Result<std::shared_ptr<AsyncByteStream>>)> done) {
+            done(Error{ErrorCode::ConnectFailed, ErrorPhase::TcpConnect,
+                       string("provider failed before the caller subscribed")});
+        };
+
+    WebSocketOptions wopt;
+    WebSocketReconnectPolicy policy;
+    policy.enabled = false;   // a failed connect ends the logical session at once
+
+    int received_once = 0;
+    int correct_code = 0;
+    for (int i = 0; i < 1000; ++i) {
+        auto ws = std::make_shared<ReconnectingWebSocket>(exec, provider, wopt, policy);
+        std::atomic<int> calls{0};
+        std::atomic<int> code_ok{0};
+
+        ws->start(string("host"), string("/ws"), Headers{});   // may finish here
+        ws->on_session_end([&](const Error* e) {
+            calls.fetch_add(1);
+            if (e && e->code() == ErrorCode::ConnectFailed) code_ok.fetch_add(1);
+        });
+
+        if (calls.load() == 1) ++received_once;
+        if (calls.load() == 1 && code_ok.load() == 1) ++correct_code;
+    }
+
+    CHECK(received_once == 1000);
+    CHECK(correct_code == 1000);
+
+#if MGHTTP_BACKEND_LIBUV
+    std::dynamic_pointer_cast<libuv_backend::UvExecutor>(exec)->shutdown();
+#else
+    std::dynamic_pointer_cast<asio_backend::AsioExecutor>(exec)->shutdown();
+#endif
+}
+
+TEST_CASE("reconnecting ws: an already-delivered session end is not replayed to a second subscriber",
+          "[websocket][reconnect][session-end]") {
+    // The replay slot is one-shot: a caller that subscribes BEFORE the end
+    // gets it inline, and subscribing again afterwards must not fire a second
+    // time (callbacks are single-slot, and a duplicate terminal event would be
+    // just as wrong as a missing one).
+    auto exec = make_executor();
+    REQUIRE(exec);
+
+    WsStreamProvider provider =
+        [](string, string,
+           std::function<void(Result<std::shared_ptr<AsyncByteStream>>)> done) {
+            done(Error{ErrorCode::ConnectFailed, ErrorPhase::TcpConnect, string("boom")});
+        };
+
+    WebSocketOptions wopt;
+    WebSocketReconnectPolicy policy;
+    policy.enabled = false;
+
+    auto ws = std::make_shared<ReconnectingWebSocket>(exec, provider, wopt, policy);
+    std::atomic<int> first_calls{0};
+    std::atomic<int> second_calls{0};
+
+    ws->on_session_end([&](const Error*) { first_calls.fetch_add(1); });
+    ws->start(string("host"), string("/ws"), Headers{});
+    CHECK(first_calls.load() == 1);
+
+    ws->on_session_end([&](const Error*) { second_calls.fetch_add(1); });
+    CHECK(second_calls.load() == 0);
+
+#if MGHTTP_BACKEND_LIBUV
+    std::dynamic_pointer_cast<libuv_backend::UvExecutor>(exec)->shutdown();
+#else
+    std::dynamic_pointer_cast<asio_backend::AsioExecutor>(exec)->shutdown();
+#endif
+}

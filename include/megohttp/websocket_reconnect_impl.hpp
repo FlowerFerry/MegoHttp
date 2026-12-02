@@ -45,8 +45,30 @@ namespace megohttp {
         error_cb_ = std::move(cb);
     }
     inline void ReconnectingWebSocket::on_session_end(SessionEndCallback cb) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        end_cb_ = std::move(cb);
+        SessionEndCallback replay_cb;
+        std::shared_ptr<Error> terminal;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            end_cb_ = std::move(cb);
+            if (terminal_pending_ && end_cb_) {
+                // The logical session ended before this subscription landed
+                // (start() connects synchronously). Hand the stored outcome to
+                // this subscriber; dropping it would leave the caller waiting
+                // forever for an event that already happened.
+                terminal_pending_ = false;
+                terminal = terminal_;
+                replay_cb = std::move(end_cb_);
+                end_cb_ = nullptr;
+            }
+        }
+        if (replay_cb) {
+            // Keep the object alive if the callback drops the caller's last
+            // reference; the session is terminal, so a replay on the
+            // registering thread cannot race a later event.
+            auto strong = weak_from_this().lock();
+            (void)strong;
+            try { replay_cb(terminal.get()); } catch (...) {}
+        }
     }
     inline void ReconnectingWebSocket::set_reconnect_events(ReconnectEvents e) {
         std::lock_guard<std::mutex> lk(mutex_);
@@ -334,8 +356,12 @@ namespace megohttp {
         SessionEndCallback cb;
         {
             std::lock_guard<std::mutex> lk(mutex_);
-            cb = end_cb_;
+            finished_ = true;
+            terminal_ = std::make_shared<Error>(reason);
+            cb = std::move(end_cb_);
             end_cb_ = nullptr;
+            // No subscriber yet: keep the outcome for the first late one.
+            terminal_pending_ = !cb;
         }
         if (cb) {
             // The pointer is valid only for this call; a caller that keeps it
@@ -360,8 +386,11 @@ namespace megohttp {
         SessionEndCallback cb;
         {
             std::lock_guard<std::mutex> lk(mutex_);
-            cb = end_cb_;
+            finished_ = true;
+            terminal_.reset();
+            cb = std::move(end_cb_);
             end_cb_ = nullptr;
+            terminal_pending_ = !cb;
         }
         if (cb) { try { cb(nullptr); } catch (...) {} }
     }

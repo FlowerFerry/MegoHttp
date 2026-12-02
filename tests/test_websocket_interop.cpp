@@ -152,9 +152,7 @@ namespace {
 TEST_CASE("permessage-deflate interoperates with Python websockets", "[interop][deflate]") {
     InteropServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start ws_deflate_server.py (%s)\n",
-                    srv.reason().c_str());
-        return;
+        SKIP("could not start ws_deflate_server.py (" << srv.reason() << ")");
     }
 
     Client cli;
@@ -204,9 +202,7 @@ TEST_CASE("a plain message still round-trips when deflate is negotiated",
     // extension is in effect; the receiver must not feed it to the inflater.
     InteropServer srv;
     if (!srv.start()) {
-        std::printf("SKIP: could not start ws_deflate_server.py (%s)\n",
-                    srv.reason().c_str());
-        return;
+        SKIP("could not start ws_deflate_server.py (" << srv.reason() << ")");
     }
 
     Client cli;
