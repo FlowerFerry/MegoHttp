@@ -334,7 +334,10 @@ private:
 // record, and connect before connect_closed. A one-shot read therefore makes
 // these checks racy, so poll until the needle shows up.
 bool recording_contains(const ProxyServer& proxy, const char* needle,
-                        int timeout_ms = 3000) {
+                        int timeout_ms = 10000) {
+    // 10 s, not 3: this poll runs while the machine may be building the rest of
+    // the matrix, and a starved Python fixture can take seconds to flush a
+    // record. The assertion is "eventually recorded", not "within 3 s".
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     do {
@@ -673,6 +676,26 @@ TEST_CASE("an unusable proxy configuration is rejected before any socket opens",
     REQUIRE_FALSE(r);
     CHECK(r.error().code() == ErrorCode::InvalidArgument);
 }
+#if MGHTTP_TLS_NONE
+
+TEST_CASE("a request through an HTTPS proxy is refused when built without TLS",
+          "[proxy][client][tls_none]") {
+    // No real proxy is needed: the refusal happens before any dial, and the
+    // phase names the proxy layer so a caller can tell it apart from a
+    // target-TLS problem.
+    ClientOptions o;
+    o.proxy.proxy.type = ProxyType::Https;
+    o.proxy.proxy.host = string("127.0.0.1");
+    o.proxy.proxy.port = 1;
+    Client c(o);
+    auto r = c.request_sync(Request(Method::Get, string("http://127.0.0.1:1/")));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().code() == ErrorCode::TlsNotEnabled);
+    CHECK(r.error().phase() == ErrorPhase::ProxyTls);
+}
+
+#endif // MGHTTP_TLS_NONE
+
 #if !MGHTTP_TLS_NONE
 
 

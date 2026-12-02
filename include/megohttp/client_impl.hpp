@@ -3939,6 +3939,28 @@ namespace megohttp {
                          use_proxy, proxy, user_agent](
                             string /*h*/, string /*p*/,
                             std::function<void(Result<std::shared_ptr<AsyncByteStream>>)> done) {
+#if MGHTTP_TLS_NONE
+            if (secure) {
+                // Built without a TLS backend: refuse before resolving or
+                // dialling, exactly like the https:// request path. Without
+                // this the client would connect first and only fail inside the
+                // TLS wrapper, so an unreachable host would be reported as a
+                // connection error instead of TlsNotEnabled.
+                //
+                // Delivered through the executor: open_websocket() starts the
+                // first attempt synchronously, so a caller that registers its
+                // callbacks right after the call must still see this error.
+                const Error err{ErrorCode::TlsNotEnabled, ErrorPhase::None,
+                                string("wss:// requires a TLS backend")};
+                auto ex = impl->executor;
+                if (ex) {
+                    ex->post([done, err]() mutable { done(err); });
+                } else {
+                    done(err);
+                }
+                return;
+            }
+#endif
             auto exe = impl->executor;
             if (!exe) {
                 done(Error{ErrorCode::NotImplemented, ErrorPhase::None,

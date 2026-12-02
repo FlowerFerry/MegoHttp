@@ -158,14 +158,36 @@ namespace {
 
 } // namespace
 
+#if MGHTTP_TLS_NONE
+
+TEST_CASE("wss is refused when built without a TLS backend",
+          "[interop][proxy][websocket][tls_none]") {
+    // The positive proxy cases are compiled out in this configuration; a
+    // printf-then-return "skip" would still count as a passing case.
+    Client cli;
+    WebSocketOptions wopt;
+    wopt.enable_deflate = true;   // the TLS gate comes first
+    WebSocketReconnectPolicy policy;
+
+    // A provider-level refusal never creates a session, so it is reported
+    // through on_session_end (with a reason), not through on_open.
+    std::atomic<bool> done{false};
+    Error seen;
+    auto ws = cli.open_websocket(string("wss://127.0.0.1:1/"), wopt, policy);
+    ws->on_session_end([&](const Error* reason) {
+        if (reason) seen = *reason;
+        done.store(true);
+    });
+    REQUIRE(wait_until([&] { return done.load(); }, 5000));
+    CHECK(seen.code() == ErrorCode::TlsNotEnabled);
+    CHECK(seen.phase() == ErrorPhase::None);
+    cli.shutdown();
+}
+
+#else
+
 TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
           "[interop][proxy][websocket]") {
-#if MGHTTP_TLS_NONE
-    // wss:// needs a TLS implementation; a TLS_NONE build refuses it by design
-    // (TlsNotEnabled), so there is nothing to exercise here.
-    std::printf("SKIP: TLS is not compiled in (MGHTTP_TLS_NONE)\n");
-    return;
-#else
     // Proxy first (it needs to be listening), then the WSS endpoint.
     // The proxy dumps what it observed (CONNECT authority, headers, ...) to
     // this file. It must be set BEFORE the proxy starts, because the dump loop
@@ -258,6 +280,10 @@ TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
     REQUIRE(came_up);
     REQUIRE(!open_err);
 
+    // Negotiation must have SUCCEEDED across the tunnel: the echo below only
+    // proves bytes moved, which a plaintext upgrade would too.
+    CHECK(ws->negotiated_deflate().enabled);
+
     // The proxy must have been asked for a CONNECT to the target: assert on
     // the recording rather than on stdout, which only carries the READY line.
     std::string recorded;
@@ -289,5 +315,106 @@ TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
     // The recording path is process-global; leaving it set would point a later
     // proxy test (test_client_proxy) at a file this test deletes.
     _putenv_s("MEGOHTTP_PROXY_RECORDING", "");
-#endif // !MGHTTP_TLS_NONE
 }
+
+TEST_CASE("wss through an HTTPS proxy (layered TLS) negotiates deflate",
+          "[interop][proxy][websocket][https_proxy]") {
+    // The proxy speaks TLS itself and carries a CONNECT tunnel inside that TLS;
+    // the target then runs its own TLS and permessage-deflate on top. The
+    // negotiation result is asserted, not just the echo.
+    char recfile[MAX_PATH]{};
+    {
+        char td[MAX_PATH]{};
+        GetTempPathA(MAX_PATH, td);
+        char tf[MAX_PATH]{};
+        GetTempFileNameA(td, "pr", 0, tf);
+        strncpy(recfile, tf, sizeof recfile);
+    }
+    _putenv_s("MEGOHTTP_PROXY_RECORDING", recfile);
+
+    const std::string cert = std::string(MEGOHTTP_TLS_FIXTURE_DIR) + "/server-cert.pem";
+    const std::string key = std::string(MEGOHTTP_TLS_FIXTURE_DIR) + "/server-key.pem";
+    const std::string ca = std::string(MEGOHTTP_TLS_FIXTURE_DIR) + "/ca.pem";
+
+    PyProcess proxy;
+    if (!proxy.start("proxy_test_server.py",
+                     "--mode forward --tls-cert \"" + cert + "\" --tls-key \"" + key + "\"")) {
+        SKIP("proxy_test_server.py unavailable");
+    }
+    if (!proxy.await_ready()) {
+        SKIP("proxy did not report READY (" << proxy.output() << ")");
+    }
+
+    PyProcess wss;
+    const std::string tls_args =
+        std::string("--tls --certdir \"") + MEGOHTTP_TLS_FIXTURE_DIR + "\"";
+    if (!wss.start("ws_deflate_server.py", tls_args) || !wss.await_ready()) {
+        SKIP("ws_deflate_server.py (tls) unavailable");
+    }
+
+    ClientOptions opts;
+    opts.proxy.proxy.type = ProxyType::Https;
+    opts.proxy.proxy.host = string("127.0.0.1");
+    opts.proxy.proxy.port = proxy.port();
+    // The PROXY layer trusts the test CA and checks its own name; the target
+    // fixture certificate is accepted without PKI assertions, which belong to
+    // test_client_tls / test_tls_trust.
+    opts.proxy.tls.ca_file = string(ca.c_str());
+    opts.proxy.tls.hostname = string("localhost");
+    opts.tls.verify_peer = false;
+
+    Client cli(opts);
+    REQUIRE(cli.options().proxy.proxy.type == ProxyType::Https);
+    REQUIRE(cli.options().proxy.proxy.port == proxy.port());
+
+    WebSocketOptions wopt;
+    wopt.enable_deflate = true;
+    WebSocketReconnectPolicy policy;
+
+    std::atomic<bool> opened{false};
+    Error open_err;
+    std::vector<std::string> echoed;
+    std::atomic<bool> got{false};
+
+    auto ws = cli.open_websocket(to_view(make_url(wss.port())), wopt, policy);
+    ws->on_open([&](const Error& e) { open_err = e; opened.store(true); });
+    ws->on_message([&](WsMessageType, const std::vector<uint8_t>& d) {
+        echoed.emplace_back(reinterpret_cast<const char*>(d.data()), d.size());
+        got.store(true);
+    });
+
+    INFO("proxy output: " << proxy.output());
+    REQUIRE(wait_until([&] { return opened.load(); }));
+    REQUIRE(!open_err);
+    CHECK(ws->negotiated_deflate().enabled);
+
+    // Prove the proxy layer really was TLS and really saw a CONNECT: the
+    // fixture only records "tls": true when its listener was wrapped.
+    std::string recorded;
+    const bool saw_tls = wait_until([&] {
+        std::ifstream f(recfile);
+        if (!f) return false;
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        recorded = ss.str();
+        return recorded.find("\"tls\": true") != std::string::npos;
+    }, 5000);
+    CHECK(saw_tls);
+    CHECK(recorded.find("connect") != std::string::npos);
+
+    std::string payload;
+    for (int i = 0; i < 100; ++i) payload += "wss via https proxy interop ";
+    REQUIRE(ws->send_text(string(payload.c_str())));
+    REQUIRE(wait_until([&] { return got.load(); }));
+    REQUIRE(echoed.size() == 1);
+    CHECK(echoed[0] == payload);
+
+    ws->close(1000, "done");
+    cli.shutdown();
+    wss.stop();
+    proxy.stop();
+    _putenv_s("MEGOHTTP_PROXY_RECORDING", "");
+    DeleteFileA(recfile);
+}
+
+#endif // !MGHTTP_TLS_NONE
