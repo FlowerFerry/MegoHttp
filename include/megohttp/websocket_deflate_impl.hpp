@@ -211,7 +211,9 @@ namespace megohttp {
             // RFC 6455 extension-param allows a token or a quoted-string value,
             // and requires the value AFTER unescaping to conform to token. Strip
             // the quotes and resolve quoted-pair escapes before interpreting.
-            string unescaped;
+            // Parse scratch, not library-owned text: memepp::string has no
+            // reserve/push_back, and this buffer only lives for the iteration.
+            std::vector<char> unescaped;
             if (has_value && pvalue.size() >= 2 &&
                 pvalue.front() == '"' && pvalue.back() == '"') {
                 unescaped.reserve(pvalue.size() - 2);

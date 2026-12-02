@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
     options.tls.ca_file = megohttp::string(target_ca.c_str());
 
     megohttp::Client client(std::move(options));
-    megohttp::string target(url);
+    megohttp::string target(url.c_str());
 
     megohttp::WebSocketOptions ws_options;
     ws_options.enable_deflate = true;

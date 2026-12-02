@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
     if (!hostname.empty()) options.tls.hostname = megohttp::string(hostname.c_str());
 
     megohttp::Client client(std::move(options));
-    megohttp::string target(url);
+    megohttp::string target(url.c_str());
 
     std::printf("GET %s (ca=%s)\n", url.c_str(),
                 ca.empty() ? "system trust store" : ca.c_str());

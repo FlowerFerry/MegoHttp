@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     options.tls.ca_file = megohttp::string(target_ca.c_str());
 
     megohttp::Client client(std::move(options));
-    megohttp::string target(url);
+    megohttp::string target(url.c_str());
     std::printf("GET %s via HTTPS proxy %s\n  proxy CA  = %s\n  target CA = %s\n",
                 url.c_str(), proxy.c_str(), proxy_ca.c_str(), target_ca.c_str());
 

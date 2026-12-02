@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
     options.proxy.tls.ca_file = megohttp::string(proxy_ca.c_str());
 
     megohttp::Client client(std::move(options));
-    megohttp::string target(url);
+    megohttp::string target(url.c_str());
     std::printf("GET %s through HTTPS proxy %s\n", url.c_str(), proxy.c_str());
 
     const auto result = client.get_sync(megohttp::to_view(target));

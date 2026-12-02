@@ -407,7 +407,20 @@ namespace {
             // socket open. The fixture's server thread is blocked in recv() on
             // its end, so WsEchoServer::stop() would then join forever and the
             // suite would hang instead of reporting the failed case.
-            if (session) on_loop([this] { session->terminate(); });
+            //
+            // The callbacks capture test locals declared AFTER this fixture, so
+            // those locals are already destroyed when this destructor runs: the
+            // close would report through on_error/on_message into dead stack
+            // slots (ASan stack-use-after-scope). Disarm them on the loop thread
+            // before terminating.
+            if (session) {
+                on_loop([this] {
+                    session->on_message(nullptr);
+                    session->on_error(nullptr);
+                    session->on_close(nullptr);
+                    session->terminate();
+                });
+            }
 #if MGHTTP_BACKEND_LIBUV
             if (auto e = std::dynamic_pointer_cast<libuv_backend::UvExecutor>(exec)) e->shutdown();
 #else

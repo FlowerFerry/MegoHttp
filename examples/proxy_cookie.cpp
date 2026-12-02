@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     megohttp::Client client(std::move(options));
 
     auto fetch = [&](const std::string& path) -> megohttp::Result<megohttp::Response> {
-        megohttp::string url(base + path);
+        megohttp::string url((base + path).c_str());
         std::printf("GET %s (proxy %s, %s)\n", url.c_str(), proxy.c_str(), type.c_str());
         return client.get_sync(megohttp::to_view(url));
     };

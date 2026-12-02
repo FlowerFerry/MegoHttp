@@ -424,6 +424,58 @@ megohttp::Task<int> fetch(megohttp::Client& client) {
 }
 ```
 
+## Semantics you must know
+
+Six topics the task book calls out that are easy to get wrong. Each is expanded
+in `docs/api-design.md`; this is the normative summary.
+
+**Ownership and lifetimes.** Header names/values and library text are owning
+`string` objects. Views (`string_view`) returned by lookups or handed to
+callbacks are borrowed: valid only during the call that produced them — copy
+them if you keep them. `CancelHandle` is copyable, shared cancellation state and
+does NOT keep the operation alive. A `Task` must stay alive until the code that
+consumes it runs; the Client must outlive any WebSocket/SSE session created from
+it.
+
+**Callback threads and external loops.** Every accepted request completes
+exactly once, on the Client's I/O thread (with a borrowed `Executor`, on that
+executor's loop). `ClientOptions::executor` BORROWS the loop: the library never
+creates, stops, destroys or joins it, posts a work guard only for the duration
+of a job, and `shutdown()` does not wait for the queue of a borrowed loop —
+destroy the Client before the loop dies. `is_in_loop_thread()` is exact for
+internal loops; an external Asio context answers true only inside its handlers
+and an external libuv loop cannot answer at all, so `request_sync` inside an
+external handler is not universally detectable.
+
+**TLS trust.** Each layer (proxy vs target, DoT/DoH endpoint, HTTP client)
+carries its own `TlsConfig`, so one layer's CA never vouches for the other.
+Trust comes from `ca_file` / `ca_path` when set, otherwise from the backend's
+default store (Windows ROOT, macOS Keychain, OpenSSL default paths, mbedTLS
+bundle); `verify_peer` and `verify_host` default to true, and turning them off
+must be explicit. A failed identity check never downgrades to an unverified
+connection.
+
+**Retry and redirect safety.** Retries only happen for safe methods with a
+replayable body and retryable statuses/errors; POST is never retried blindly,
+and TLS identity failures and protocol violations are never retried. 301/302/303
+drop the body, 307/308 keep it only when it is replayable; a cross-origin
+redirect strips sensitive headers. `total_timeout` covers the whole chain
+(redirects + retries), not one attempt.
+
+**Reconnect re-negotiates everything.** A reconnect is a NEW physical
+connection: it re-resolves, re-dials, re-runs the proxy/TLS handshake and
+re-negotiates the subprotocol AND permessage-deflate. No compression context
+survives a reconnect, and no WebSocket message is ever re-sent; business-level
+resume is the caller's job.
+
+**System resolver vs DoT/DoH.** By default names are resolved through the
+system resolver. `ClientOptions::resolver` replaces it with `DotResolver` /
+`DohResolver`; their strict bootstrap mode never falls back to system DNS (a
+name that is not covered by `bootstrap_ip` is a `ConfigurationError`), and DoH
+endpoints must speak HTTP/1.1 because the library speaks nothing else. Caching
+follows real TTLs (including negative TTLs); there is no plaintext-DNS fallback
+behind DoT/DoH.
+
 ## Configuration macros
 
 CMake options turn into macros of the same name; they can also be defined
@@ -469,6 +521,14 @@ means on.
   bytes while paused are bounded by `max_paused_buffer_bytes` (4 MiB default).
 - Multipart responses do not decode a part's `Content-Transfer-Encoding` or its
   own `Content-Encoding`; those headers are preserved verbatim.
+- Multipart parsing is ONE level deep and has no raw pass-through mode: every
+  part body is delivered through the sink callbacks, and a part whose body is
+  itself multipart is handed over as bytes, never recursed into.
+  `basic_parse_unvalidated` only relaxes the subtype check (mixed / related /
+  byteranges / x-mixed-replace are the validated ones).
+- `multipart/byteranges` parts are surfaced one by one (each with an optional
+  `ContentRange` parsed by `multipart_part_content_range()`); the library does
+  not reassemble the ranges into a file.
 - WebSocket incremental receive pauses at data-frame boundaries (a frame's
   inflate output is produced as one chunk); pausing inside a frame is not
   implemented. Sending while disconnected fails immediately (`WsNotOpen`) and
