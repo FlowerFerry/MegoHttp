@@ -52,7 +52,16 @@ CONFIGS = [
 _only = os.environ.get('MGHTTP_MATRIX_CONFIGS', '').strip()
 if _only:
     _wanted = {x.strip() for x in _only.split(',') if x.strip()}
+    _unknown = sorted(_wanted - {c[0] for c in CONFIGS})
+    if _unknown:
+        # A filter that matches nothing must not look like an empty green run.
+        print('run_matrix: unknown configuration(s): ' + ', '.join(_unknown),
+              file=sys.stderr)
+        sys.exit(2)
     CONFIGS = [c for c in CONFIGS if c[0] in _wanted]
+if not CONFIGS:
+    print('run_matrix: no configuration selected', file=sys.stderr)
+    sys.exit(2)
 OUT_JSON = os.environ.get('MGHTTP_MATRIX_JSON') or os.path.join(R, '_matrix.json')
 
 SUMMARY = re.compile(r'\((\d+) assertions? in (\d+) test cases?\)')
@@ -163,6 +172,8 @@ def run(name, subdir):
     }
 
 
+print('MGHTTP_TEST_PYTHON=' + (os.environ.get('MGHTTP_TEST_PYTHON') or '<unset>'),
+      flush=True)
 results = []
 for name, sub in CONFIGS:
     if not os.path.isdir(os.path.join(R, name)):
@@ -172,6 +183,12 @@ for name, sub in CONFIGS:
     r = run(name, sub)
     results.append(r)
     print({k: r[k] for k in ('name', 'suites', 'assertions', 'cases', 'skipped', 'fails')}, flush=True)
+
+if not results:
+    # Never write an empty matrix and exit 0: that is indistinguishable from
+    # "everything passed".
+    print('MATRIX FAILED: no configuration ran', file=sys.stderr)
+    sys.exit(1)
 
 with open(OUT_JSON, 'w', encoding='utf-8') as f:
     json.dump(results, f, indent=1)

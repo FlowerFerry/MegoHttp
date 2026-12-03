@@ -64,20 +64,15 @@ namespace {
             if (!GetTempFileNameA(tmpdir, "wsio", 0, tmpfile)) return false;
             port_file_ = tmpfile;
 
-            std::string cmd = "cmd.exe /c python -u \"" +
-                              std::string(MEGOHTTP_TESTS_DIR) +
-                              "/ws_deflate_server.py\"";
-            // Lets the server exit if this test binary is force-killed.
-            cmd += " --parent-pid " + std::to_string(GetCurrentProcessId());
-            if (!extra_args.empty()) cmd += " " + extra_args;
-            cmd += " > \"" + port_file_ + "\" 2>&1";
-
-            STARTUPINFOA si{};
-            si.cb = sizeof si;
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
+            // Direct interpreter spawn (no cmd.exe): the pid is Python, so the
+            // fixture can kill the server directly; the helper also appends
+            // --parent-pid, the safety net for a force-killed test binary.
+            const std::string script_path =
+                std::string(MEGOHTTP_TESTS_DIR) + "/ws_deflate_server.py";
             PROCESS_INFORMATION pi{};
-            if (!mghttp_test::spawn_in_job(cmd, si, CREATE_NO_WINDOW, pi, job_, FALSE)) {
+            if (!mghttp_test::spawn_python_script(script_path, extra_args,
+                                                  port_file_, pi, job_,
+                                                  &stdin_write_)) {
                 return false;
             }
             job_assigned_ = job_.assigned();
@@ -99,6 +94,11 @@ namespace {
         }
 
         void stop() {
+            if (stdin_write_) {
+                // EOF on stdin is the server's documented shutdown signal.
+                CloseHandle(stdin_write_);
+                stdin_write_ = nullptr;
+            }
             if (job_assigned_) {
                 job_.terminate();
             } else if (pid_ != 0) {
@@ -131,6 +131,7 @@ namespace {
         }
 
         HANDLE hproc_{nullptr};
+        HANDLE stdin_write_{nullptr};
         DWORD pid_{0};
         mghttp_test::ProcessJob job_;
         bool job_assigned_{false};

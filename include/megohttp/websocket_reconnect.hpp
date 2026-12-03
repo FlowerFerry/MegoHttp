@@ -95,8 +95,9 @@ namespace megohttp {
         void on_error(ErrorCallback cb);
         // Terminal event for the logical session, delivered at most once.
         // Subscribing after the session already ended is not a lost update:
-        // start() connects synchronously, so the outcome is replayed on the
-        // registering thread instead of being dropped.
+        // start() connects synchronously, so the stored outcome is replayed
+        // through the executor (the I/O context every other callback uses)
+        // instead of being dropped or run on the subscribing thread.
         void on_session_end(SessionEndCallback cb);
         void set_reconnect_events(ReconnectEvents events);
 

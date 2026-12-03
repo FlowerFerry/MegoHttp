@@ -64,20 +64,16 @@ namespace {
             if (!GetTempFileNameA(tmpdir, "pyio", 0, tmpfile)) return false;
             out_file_ = tmpfile;
 
-            std::string cmd = "cmd.exe /c python -u \"" +
-                              std::string(MEGOHTTP_TESTS_DIR) + "/" + script + "\"";
-            if (!args.empty()) cmd += " " + args;
-            if (script == "proxy_test_server.py") {
-                cmd += " --parent-pid " + std::to_string(GetCurrentProcessId());
-            }
-            cmd += " > \"" + out_file_ + "\" 2>&1";
-
-            STARTUPINFOA si{};
-            si.cb = sizeof si;
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
+            // Spawn the interpreter directly (no cmd.exe wrapper): the pid we
+            // keep is Python itself, so stop() kills the server even when no
+            // Job Object could be created (host already inside a job). The
+            // helper also appends --parent-pid for every script, so a
+            // force-killed test binary cannot leave the server behind.
+            const std::string script_path =
+                std::string(MEGOHTTP_TESTS_DIR) + "/" + script;
             PROCESS_INFORMATION pi{};
-            if (!mghttp_test::spawn_in_job(cmd, si, CREATE_NO_WINDOW, pi, job_, FALSE)) {
+            if (!mghttp_test::spawn_python_script(script_path, args, out_file_, pi, job_,
+                                                  &stdin_write_)) {
                 return false;
             }
             job_assigned_ = job_.assigned();
@@ -113,6 +109,12 @@ namespace {
         std::string output() const { return read(); }
 
         void stop() {
+            if (stdin_write_) {
+                // Graceful path: the server blocks on stdin.read(), so EOF
+                // makes it close the listener and exit on its own.
+                CloseHandle(stdin_write_);
+                stdin_write_ = nullptr;
+            }
             if (job_assigned_) {
                 job_.terminate();
             } else if (pid_ != 0) {
@@ -142,6 +144,7 @@ namespace {
         }
 
         HANDLE hproc_{nullptr};
+        HANDLE stdin_write_{nullptr};
         DWORD pid_{0};
         mghttp_test::ProcessJob job_;
         bool job_assigned_{false};

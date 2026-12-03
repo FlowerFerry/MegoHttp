@@ -124,6 +124,78 @@ namespace mghttp_test {
         return true;
     }
 
+    // Starts a Python fixture script directly (no cmd.exe wrapper) with its
+    // stdout and stderr redirected to `log_path`, and always appends
+    // `--parent-pid <this process>` so the script can exit on its own when the
+    // test binary is force-killed. Returns the interpreter's PROCESS_INFORMATION:
+    // the fixture's pid is therefore the Python pid, which makes
+    // terminate_child() effective even when a Job Object could not be used
+    // (host already inside a job, or assignment refused).
+    inline bool spawn_python_script(const std::string& script_path,
+                                    const std::string& extra_args,
+                                    const std::string& log_path,
+                                    PROCESS_INFORMATION& pi,
+                                    ProcessJob& job,
+                                    HANDLE* stdin_keepalive = nullptr) {
+        // The fixture scripts need the `websockets` package. Which interpreter
+        // answers to `python` depends on PATH and can change underneath a test
+        // host, so allow an explicit override; the default stays the platform
+        // one (CI installs the package into it).
+        const char* override_python = std::getenv("MGHTTP_TEST_PYTHON");
+        const std::string python =
+            (override_python && *override_python) ? std::string(override_python)
+                                                  : std::string(MEGHTTP_PYTHON);
+        std::string cmd = "\"" + python + "\" -u \"" + script_path + "\"";
+        if (!extra_args.empty()) cmd += " " + extra_args;
+        cmd += " --parent-pid " + std::to_string(GetCurrentProcessId());
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof sa;
+        sa.bInheritHandle = TRUE;
+        HANDLE out = CreateFileA(log_path.c_str(), GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out == INVALID_HANDLE_VALUE) return false;
+        // STARTF_USESTDHANDLES requires inheritable handles.
+        SetHandleInformation(out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+        // The servers block on stdin.read() to stay alive. Give them the read
+        // end of a pipe and keep the write end open here: a NUL device would
+        // return EOF immediately and the server would exit right after READY.
+        // Closing the write end later (normal stop, or this process dying) is
+        // the graceful shutdown signal.
+        HANDLE in_read = nullptr;
+        HANDLE in_write = nullptr;
+        if (!CreatePipe(&in_read, &in_write, &sa, 0)) {
+            CloseHandle(out);
+            return false;
+        }
+        SetHandleInformation(in_read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+        STARTUPINFOA si{};
+        si.cb = sizeof si;
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = out;
+        si.hStdError = out;
+        si.hStdInput = in_read;
+
+        const bool ok = spawn_in_job(cmd, si, CREATE_NO_WINDOW, pi, job,
+                                     /*inherit_handles=*/TRUE);
+        CloseHandle(out);
+        CloseHandle(in_read);   // the child owns its inherited copy now
+        if (!ok) {
+            CloseHandle(in_write);
+            return false;
+        }
+        if (stdin_keepalive) {
+            *stdin_keepalive = in_write;
+        } else {
+            CloseHandle(in_write);
+        }
+        return true;
+    }
+
     // Terminates the direct child spawned by spawn_in_job (the Python server).
     //
     // Deliberately NOT `taskkill /F /T`: on this host that command fast-fails
@@ -133,8 +205,9 @@ namespace mghttp_test {
     // /F without /T and TerminateProcess are both clean). Terminating the child
     // directly is also cheaper - no cmd.exe spawn per fixture.
     //
-    // The fixtures start the Python interpreter directly, so there is no
-    // grandchild that /T would have reached. Where a Job Object exists,
+    // The fixtures start the Python interpreter directly (spawn_python_script),
+    // so `pid` IS the interpreter: there is no cmd.exe wrapper whose death
+    // would orphan Python. Where a Job Object exists,
     // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE already kills the whole tree.
     inline void terminate_child(unsigned long pid) {
         if (pid == 0) return;

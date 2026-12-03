@@ -61,13 +61,33 @@ namespace megohttp {
                 end_cb_ = nullptr;
             }
         }
-        if (replay_cb) {
-            // Keep the object alive if the callback drops the caller's last
-            // reference; the session is terminal, so a replay on the
-            // registering thread cannot race a later event.
-            auto strong = weak_from_this().lock();
-            (void)strong;
+        if (!replay_cb) return;
+
+        // The replay is a network callback like any other: it must run on the
+        // I/O context, not on whichever thread happened to subscribe late.
+        // weak_from_this() instead of shared_from_this(): on_session_end must
+        // not throw for an object that is not shared-owned (start() already
+        // requires shared ownership, but subscribing does not).
+        auto ex = executor_;
+        auto self = weak_from_this().lock();
+        if (!ex || !self) {
+            // No executor configured or no shared owner (test seam): there is
+            // no I/O context to dispatch to, so deliver where it was asked for.
             try { replay_cb(terminal.get()); } catch (...) {}
+            return;
+        }
+
+        try {
+            ex->post([replay_cb, terminal, self]() {
+                (void)self;   // keeps the socket alive until the callback runs
+                try { replay_cb(terminal.get()); } catch (...) {}
+            });
+        } catch (...) {
+            // post() failed (executor already shutting down): re-arm so a
+            // future subscriber can still receive the terminal outcome. It is
+            // never delivered on the wrong thread as a fallback.
+            std::lock_guard<std::mutex> lk(mutex_);
+            terminal_pending_ = true;
         }
     }
     inline void ReconnectingWebSocket::set_reconnect_events(ReconnectEvents e) {

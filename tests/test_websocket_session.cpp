@@ -197,9 +197,18 @@ namespace {
         }
 
         uint16_t port() const { return port_; }
-        std::string request_head() const { return request_head_; }
-        // Bytes the client sent after the head (i.e. its frames).
-        std::vector<uint8_t> client_frames() const { return client_frames_; }
+        std::string request_head() const {
+            std::lock_guard<std::mutex> lk(mu_);
+            return request_head_;
+        }
+        // Bytes the client sent after the head (i.e. its frames). The server
+        // thread appends while tests poll this, so both sides go through mu_:
+        // copying a vector during a reallocation is a data race that corrupts
+        // the heap (seen as 0xC0000374 / 0xC0000005 under matrix load).
+        std::vector<uint8_t> client_frames() const {
+            std::lock_guard<std::mutex> lk(mu_);
+            return client_frames_;
+        }
 
         // Inject a server->client frame right after the handshake.
         void set_greeting(std::vector<uint8_t> f) { greeting_ = std::move(f); }
@@ -233,7 +242,10 @@ namespace {
                 if (n <= 0) { sock_close(c); return; }
                 head.append(buf, static_cast<size_t>(n));
             }
-            request_head_ = head;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                request_head_ = head;
+            }
 
             if (!reject_.empty()) {
                 ::send(c, reject_.data(), static_cast<int>(reject_.size()), 0);
@@ -273,7 +285,10 @@ namespace {
             for (;;) {
                 int n = static_cast<int>(::recv(c, buf, sizeof buf, 0));
                 if (n <= 0) break;
-                client_frames_.insert(client_frames_.end(), buf, buf + n);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    client_frames_.insert(client_frames_.end(), buf, buf + n);
+                }
                 echo_buf.insert(echo_buf.end(), buf, buf + n);
                 // Echo the raw bytes back (a masked client frame unmasked would
                 // be wrong for a real server, so unmask then re-frame). The
@@ -349,6 +364,9 @@ namespace {
         uint16_t port_{0};
         std::atomic<bool> running_{false};
         std::thread th_;
+        // Guards request_head_ and client_frames_: the server thread writes,
+        // the test thread reads (often in a polling loop).
+        mutable std::mutex mu_;
         std::string request_head_;
         std::vector<uint8_t> client_frames_;
         std::vector<uint8_t> greeting_;
