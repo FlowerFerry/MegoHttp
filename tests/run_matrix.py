@@ -49,20 +49,22 @@ CONFIGS = [
 
 # Optional filters, used when re-checking one configuration or when proving the
 # failure path: MGHTTP_MATRIX_CONFIGS=build_msvc, MGHTTP_MATRIX_JSON=_matrix_x.json.
-_only = os.environ.get('MGHTTP_MATRIX_CONFIGS', '').strip()
-if _only:
-    _wanted = {x.strip() for x in _only.split(',') if x.strip()}
-    _unknown = sorted(_wanted - {c[0] for c in CONFIGS})
-    if _unknown:
-        # A filter that matches nothing must not look like an empty green run.
-        print('run_matrix: unknown configuration(s): ' + ', '.join(_unknown),
-              file=sys.stderr)
-        sys.exit(2)
-    CONFIGS = [c for c in CONFIGS if c[0] in _wanted]
-if not CONFIGS:
-    print('run_matrix: no configuration selected', file=sys.stderr)
-    sys.exit(2)
-OUT_JSON = os.environ.get('MGHTTP_MATRIX_JSON') or os.path.join(R, '_matrix.json')
+def selected_configs(configs):
+    """Apply MGHTTP_MATRIX_CONFIGS; return None when nothing can be run."""
+    only = os.environ.get('MGHTTP_MATRIX_CONFIGS', '').strip()
+    if only:
+        wanted = {x.strip() for x in only.split(',') if x.strip()}
+        unknown = sorted(wanted - {c[0] for c in configs})
+        if unknown:
+            # A filter that matches nothing must not look like an empty green run.
+            print('run_matrix: unknown configuration(s): ' + ', '.join(unknown),
+                  file=sys.stderr)
+            return None
+        configs = [c for c in configs if c[0] in wanted]
+    if not configs:
+        print('run_matrix: no configuration selected', file=sys.stderr)
+        return None
+    return configs
 
 SUMMARY = re.compile(r'\((\d+) assertions? in (\d+) test cases?\)')
 SKIPPED = re.compile(r'test cases:\s+(\d+) \|\s+(\d+) passed \|\s+(\d+) skipped')
@@ -93,6 +95,12 @@ def run(name, subdir):
         return {'name': name, 'suites': 0, 'assertions': 0, 'cases': 0,
                 'skipped': 0, 'all_skipped': [], 'partial_skips': [],
                 'fails': ['<ctest -N failed>'], 'suite_details': []}
+    if not listed:
+        # `Total Tests: 0` means this configuration verified nothing; an empty
+        # run must never be reported as success.
+        return {'name': name, 'suites': 0, 'assertions': 0, 'cases': 0,
+                'skipped': 0, 'all_skipped': [], 'partial_skips': [],
+                'fails': ['<no tests registered>'], 'suite_details': []}
     logdir = os.path.join(R, '_matrix_logs', name)
     os.makedirs(logdir, exist_ok=True)
     suites = []
@@ -172,29 +180,44 @@ def run(name, subdir):
     }
 
 
-print('MGHTTP_TEST_PYTHON=' + (os.environ.get('MGHTTP_TEST_PYTHON') or '<unset>'),
-      flush=True)
-results = []
-for name, sub in CONFIGS:
-    if not os.path.isdir(os.path.join(R, name)):
-        results.append({'name': name, 'missing': True})
-        print(name, 'MISSING', flush=True)
-        continue
-    r = run(name, sub)
-    results.append(r)
-    print({k: r[k] for k in ('name', 'suites', 'assertions', 'cases', 'skipped', 'fails')}, flush=True)
+def main():
+    configs = selected_configs(CONFIGS)
+    if configs is None:
+        return 2
+    out_json = (os.environ.get('MGHTTP_MATRIX_JSON') or
+                os.path.join(R, '_matrix.json'))
 
-if not results:
-    # Never write an empty matrix and exit 0: that is indistinguishable from
-    # "everything passed".
-    print('MATRIX FAILED: no configuration ran', file=sys.stderr)
-    sys.exit(1)
+    print('MGHTTP_TEST_PYTHON=' + (os.environ.get('MGHTTP_TEST_PYTHON') or '<unset>'),
+          flush=True)
+    results = []
+    for name, sub in configs:
+        if not os.path.isdir(os.path.join(R, name)):
+            results.append({'name': name, 'missing': True})
+            print(name, 'MISSING', flush=True)
+            continue
+        r = run(name, sub)
+        results.append(r)
+        print({k: r[k] for k in ('name', 'suites', 'assertions', 'cases',
+                                 'skipped', 'fails')}, flush=True)
 
-with open(OUT_JSON, 'w', encoding='utf-8') as f:
-    json.dump(results, f, indent=1)
+    if not results:
+        # Never write an empty matrix and exit 0: that is indistinguishable
+        # from "everything passed".
+        print('MATRIX FAILED: no configuration ran', file=sys.stderr)
+        return 1
 
-failed = [r['name'] for r in results if r.get('missing') or r.get('fails')]
-if failed:
-    print('MATRIX FAILED:', ', '.join(failed), flush=True)
-    sys.exit(1)
-print('DONE', flush=True)
+    with open(out_json, 'w', encoding='utf-8') as f:
+        json.dump(results, f, indent=1)
+
+    # A configuration that registered zero suites verified nothing.
+    failed = [r['name'] for r in results
+              if r.get('missing') or r.get('fails') or r.get('suites', 0) == 0]
+    if failed:
+        print('MATRIX FAILED:', ', '.join(failed), flush=True)
+        return 1
+    print('DONE', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
