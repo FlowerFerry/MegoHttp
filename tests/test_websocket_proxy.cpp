@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -179,27 +180,36 @@ TEST_CASE("wss is refused when built without a TLS backend",
     // is delivered through the executor, so a caller that subscribes right
     // after the call can race the terminal event. The library must replay it
     // to the late subscriber; 200 iterations make a drop deterministic.
-    int received = 0;
-    for (int i = 0; i < 200; ++i) {
+    // Shared, heap-owned state: the replay runs on the I/O context, so it can
+    // still execute after wait_until() times out and this stack frame (or the
+    // whole test case) is gone. A stack capture would dangle in exactly that
+    // failure path; the callback owns a reference and keeps the state alive.
+    struct RefusalState {
         std::atomic<int> calls{0};
         std::atomic<int> correct{0};
+    };
+
+    int received = 0;
+    for (int i = 0; i < 200; ++i) {
+        auto state = std::make_shared<RefusalState>();
         auto ws = cli.open_websocket(string("wss://127.0.0.1:1/"), wopt, policy);
-        ws->on_session_end([&](const Error* reason) {
+        ws->on_session_end([state](const Error* reason) {
             // Finish every access the test thread depends on BEFORE making the
-            // call visible: the test may destroy these locals as soon as it
+            // call visible: the test may drop its reference as soon as it
             // observes the count, so the increment below must be the last
             // touch (release pairs with the acquire load in wait_until).
             const bool ok = reason &&
                             reason->code() == ErrorCode::TlsNotEnabled &&
                             reason->phase() == ErrorPhase::None;
-            if (ok) correct.fetch_add(1, std::memory_order_relaxed);
-            calls.fetch_add(1, std::memory_order_release);
+            if (ok) state->correct.fetch_add(1, std::memory_order_relaxed);
+            state->calls.fetch_add(1, std::memory_order_release);
         });
-        REQUIRE(wait_until([&] { return calls.load(std::memory_order_acquire) > 0; },
-                           2000));
-        CHECK(calls.load() == 1);
-        CHECK(correct.load() == 1);
-        if (calls.load() == 1 && correct.load() == 1) ++received;
+        REQUIRE(wait_until([&] {
+            return state->calls.load(std::memory_order_acquire) > 0;
+        }, 2000));
+        CHECK(state->calls.load() == 1);
+        CHECK(state->correct.load() == 1);
+        if (state->calls.load() == 1 && state->correct.load() == 1) ++received;
     }
     CHECK(received == 200);
     cli.shutdown();

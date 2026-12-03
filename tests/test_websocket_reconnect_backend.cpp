@@ -405,47 +405,49 @@ TEST_CASE("reconnecting ws: a session that ends before on_session_end() is subsc
     WebSocketReconnectPolicy policy;
     policy.enabled = false;   // a failed connect ends the logical session at once
 
+    // One heap-owned state per socket, captured by value: a replay that fires
+    // after wait_until() times out still owns its state, so the failure path
+    // cannot dangle (a stack capture would).
+    struct ReplayState {
+        std::atomic<int> calls{0};
+        std::atomic<int> code_ok{0};
+    };
+
     std::vector<std::shared_ptr<ReconnectingWebSocket>> sockets;
-    std::vector<std::unique_ptr<std::atomic<int>>> calls;
-    std::vector<std::unique_ptr<std::atomic<int>>> code_ok;
+    std::vector<std::shared_ptr<ReplayState>> states;
     sockets.reserve(1000);
-    calls.reserve(1000);
-    code_ok.reserve(1000);
+    states.reserve(1000);
 
     for (int i = 0; i < 1000; ++i) {
-        auto c = std::make_unique<std::atomic<int>>(0);
-        auto k = std::make_unique<std::atomic<int>>(0);
+        auto state = std::make_shared<ReplayState>();
         auto ws = std::make_shared<ReconnectingWebSocket>(exec, provider, wopt, policy);
         ws->start(string("host"), string("/ws"), Headers{});   // may finish here
-        auto* cp = c.get();
-        auto* kp = k.get();
-        ws->on_session_end([cp, kp](const Error* e) {
+        ws->on_session_end([state](const Error* e) {
             // Same ordering rule as the proxy refusal test: update everything
             // the waiter reads BEFORE publishing the call count, so a waiter
             // that sees the count also sees the verdict.
             const bool ok = e && e->code() == ErrorCode::ConnectFailed;
-            if (ok) kp->fetch_add(1, std::memory_order_relaxed);
-            cp->fetch_add(1, std::memory_order_release);
+            if (ok) state->code_ok.fetch_add(1, std::memory_order_relaxed);
+            state->calls.fetch_add(1, std::memory_order_release);
         });
         sockets.push_back(std::move(ws));
-        calls.push_back(std::move(c));
-        code_ok.push_back(std::move(k));
+        states.push_back(std::move(state));
     }
 
     // The replay is dispatched to the I/O context, so completion is
     // asynchronous: wait for every socket, then assert each fired exactly once.
     REQUIRE(wait_until([&] {
-        for (auto& c : calls) {
-            if (c->load(std::memory_order_acquire) == 0) return false;
+        for (auto& s : states) {
+            if (s->calls.load(std::memory_order_acquire) == 0) return false;
         }
         return true;
     }, 10000));
 
     int received_once = 0;
     int correct_code = 0;
-    for (size_t i = 0; i < calls.size(); ++i) {
-        if (calls[i]->load() == 1) ++received_once;
-        if (calls[i]->load() == 1 && code_ok[i]->load() == 1) ++correct_code;
+    for (auto& s : states) {
+        if (s->calls.load() == 1) ++received_once;
+        if (s->calls.load() == 1 && s->code_ok.load() == 1) ++correct_code;
     }
     CHECK(received_once == 1000);
     CHECK(correct_code == 1000);
@@ -478,16 +480,24 @@ TEST_CASE("reconnecting ws: a replayed session end runs on the executor thread",
     ws->start(string("host"), string("/ws"), Headers{});
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-    std::atomic<bool> done{false};
-    std::atomic<bool> ran_on_io{false};
+    // Shared state for the same reason as the 1000-iteration test: a replay
+    // that arrives after the wait times out must not touch a dead stack frame.
+    struct ThreadCheck {
+        std::atomic<bool> done{false};
+        std::atomic<bool> ran_on_io{false};
+    };
+    auto check = std::make_shared<ThreadCheck>();
     const std::thread::id subscribing_thread = std::this_thread::get_id();
-    ws->on_session_end([&](const Error*) {
-        ran_on_io.store(std::this_thread::get_id() != subscribing_thread);
-        done.store(true);
+    ws->on_session_end([check, subscribing_thread](const Error*) {
+        check->ran_on_io.store(std::this_thread::get_id() != subscribing_thread,
+                               std::memory_order_relaxed);
+        check->done.store(true, std::memory_order_release);
     });
 
-    REQUIRE(wait_until([&] { return done.load(); }, 5000));
-    CHECK(ran_on_io.load());
+    REQUIRE(wait_until([&] {
+        return check->done.load(std::memory_order_acquire);
+    }, 5000));
+    CHECK(check->ran_on_io.load());
 
 #if MGHTTP_BACKEND_LIBUV
     std::dynamic_pointer_cast<libuv_backend::UvExecutor>(exec)->shutdown();
