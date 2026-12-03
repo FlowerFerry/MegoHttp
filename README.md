@@ -4,12 +4,11 @@ A header-only C++17 HTTP/1.1 client library (namespace `megohttp`), with an
 additional coroutine interface under C++20. The network backend is libuv **or**
 standalone Asio; TLS is built with OpenSSL, mbedTLS, or disabled entirely.
 
-> Status: phases 0–7 are done on the feature side (infrastructure, async
-> lifecycle, HTTP completeness/streaming, TLS, pool/redirect/retry/proxy/
-> Cookie/gzip+Brotli/multipart, DoT/DoH, SSE/WebSocket/permessage-deflate/
-> auto-reconnect, C++20 coroutines). Known gaps are listed under
-> [Known limitations](#known-limitations); phase 8 (full matrix, UBSan/TSan,
-> aggregated examples, release documents) is in progress.
+> Status: the feature set below is implemented and exercised by the test
+> matrix, the examples and the CI sanitizer jobs. Known gaps are listed under
+> [Known limitations](#known-limitations); the main ones are thread-sanitizer
+> coverage, runtime coverage of the proxy/DoT/DoH suites outside Windows, and
+> device testing.
 
 ## Features
 
@@ -77,13 +76,6 @@ in [`LICENSE`](LICENSE). The dependencies in the table above are not
 vendored into the repository and each keeps its own licence — check the tree you
 fetch for the exact terms.
 
-Functional evidence on this host is from **Windows + MSVC 2022 x64** (Ninja and
-the Visual Studio generator; the local build links OpenSSL 1.1.1g). CI also
-covers Linux (GCC/Clang, x64/x86/aarch64/armv7) and macOS arm64 builds with a
-subset of the runtime suites, plus Android/iOS cross-compilation. A successful
-cross-compile is not a device run; device testing still has to be done
-separately.
-
 ## Build
 
 ```bash
@@ -121,8 +113,9 @@ Two harness caveats:
 - Binaries produced by the **Visual Studio generator** land in
   `<build-dir>/tests/Release/`, which `run_tests.py` does not scan. Use
   `tests/run_matrix.py` for those configurations, or run the binaries directly.
-- `ctest` hangs on this project's verification host, so it is not an acceptance
-  path here.
+- `ctest` is not used for this project's routine test runs: it hung on the
+  reference Windows host, so use `run_tests.py` / `run_matrix.py`, or run the
+  binaries directly.
 
 ### CI
 
@@ -154,9 +147,15 @@ processes through Windows APIs; runtime coverage outside Windows is limited to
 the portable-core and sanitizer jobs until those fixtures gain POSIX process
 management.
 
+The reference platform is **Windows + MSVC 2022 x64** (Ninja and the Visual
+Studio generator; OpenSSL 1.1.1g). CI adds Linux (GCC/Clang,
+x64/x86/aarch64/armv7) and macOS arm64 builds with a subset of the runtime
+suites, plus Android/iOS cross-compilation. A successful cross-compile is not a
+device run, and device testing is a separate step.
+
 ### Examples
 
-All twenty-four examples from the task book list live in `examples/`, each gated
+All twenty-four examples live in `examples/`, each gated
 on the feature it demonstrates so a build with that feature off prints a `skip`
 line instead of failing — from sync GET and future/callback forms through external
 loops, HTTPS with a custom CA, multipart upload/streaming, SSE, WebSocket
@@ -175,8 +174,7 @@ build/examples/megohttp_example_sync_get http://127.0.0.1:8080/
 ```
 
 The coroutine example additionally needs `-DCMAKE_CXX_STANDARD=20
--DMGHTTP_ENABLE_COROUTINES=ON`. The remaining examples from the task book list
-are still part of phase 8.
+-DMGHTTP_ENABLE_COROUTINES=ON`.
 
 ## Minimal usage
 
@@ -426,8 +424,7 @@ megohttp::Task<int> fetch(megohttp::Client& client) {
 
 ## Semantics you must know
 
-Six topics the task book calls out that are easy to get wrong. Each is expanded
-in `docs/api-design.md`; this is the normative summary.
+Six topics that are easy to get wrong. The summary below is normative.
 
 **Ownership and lifetimes.** Header names/values and library text are owning
 `string` objects. Views (`string_view`) returned by lookups or handed to
