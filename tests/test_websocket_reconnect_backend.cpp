@@ -420,8 +420,12 @@ TEST_CASE("reconnecting ws: a session that ends before on_session_end() is subsc
         auto* cp = c.get();
         auto* kp = k.get();
         ws->on_session_end([cp, kp](const Error* e) {
-            cp->fetch_add(1);
-            if (e && e->code() == ErrorCode::ConnectFailed) kp->fetch_add(1);
+            // Same ordering rule as the proxy refusal test: update everything
+            // the waiter reads BEFORE publishing the call count, so a waiter
+            // that sees the count also sees the verdict.
+            const bool ok = e && e->code() == ErrorCode::ConnectFailed;
+            if (ok) kp->fetch_add(1, std::memory_order_relaxed);
+            cp->fetch_add(1, std::memory_order_release);
         });
         sockets.push_back(std::move(ws));
         calls.push_back(std::move(c));
@@ -432,7 +436,7 @@ TEST_CASE("reconnecting ws: a session that ends before on_session_end() is subsc
     // asynchronous: wait for every socket, then assert each fired exactly once.
     REQUIRE(wait_until([&] {
         for (auto& c : calls) {
-            if (c->load() == 0) return false;
+            if (c->load(std::memory_order_acquire) == 0) return false;
         }
         return true;
     }, 10000));

@@ -185,13 +185,18 @@ TEST_CASE("wss is refused when built without a TLS backend",
         std::atomic<int> correct{0};
         auto ws = cli.open_websocket(string("wss://127.0.0.1:1/"), wopt, policy);
         ws->on_session_end([&](const Error* reason) {
-            calls.fetch_add(1);
-            if (reason && reason->code() == ErrorCode::TlsNotEnabled &&
-                reason->phase() == ErrorPhase::None) {
-                correct.fetch_add(1);
-            }
+            // Finish every access the test thread depends on BEFORE making the
+            // call visible: the test may destroy these locals as soon as it
+            // observes the count, so the increment below must be the last
+            // touch (release pairs with the acquire load in wait_until).
+            const bool ok = reason &&
+                            reason->code() == ErrorCode::TlsNotEnabled &&
+                            reason->phase() == ErrorPhase::None;
+            if (ok) correct.fetch_add(1, std::memory_order_relaxed);
+            calls.fetch_add(1, std::memory_order_release);
         });
-        REQUIRE(wait_until([&] { return calls.load() > 0; }, 2000));
+        REQUIRE(wait_until([&] { return calls.load(std::memory_order_acquire) > 0; },
+                           2000));
         CHECK(calls.load() == 1);
         CHECK(correct.load() == 1);
         if (calls.load() == 1 && correct.load() == 1) ++received;
