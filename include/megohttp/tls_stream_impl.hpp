@@ -354,9 +354,9 @@ inline bool TlsStream::Impl::init_openssl() {
     // SSL_set_alpn_protos sets it on THIS connection. Doing it on the SSL_CTX
     // after SSL_new does nothing, because the client list is copied when the
     // SSL object is created.
-    if (config_.alpn_protocols && !config_.alpn_protocols->empty()) {
+    if (!config_.alpn_protocols.empty()) {
         std::vector<uint8_t> wire;
-        for (const auto& proto : *config_.alpn_protocols) {
+        for (const auto& proto : config_.alpn_protocols) {
             if (proto.empty() || proto.size() > 255) return false;
             wire.push_back(static_cast<uint8_t>(proto.size()));
             wire.insert(wire.end(), proto.begin(), proto.end());
@@ -529,9 +529,9 @@ inline bool TlsStream::Impl::init_mbedtls() {
         if (mbedtls_ssl_conf_own_cert(&conf_, &clicert_, &pkey_) != 0) return false;
     }
 
-    if (config_.alpn_protocols && !config_.alpn_protocols->empty()) {
-        alpn_list_.reserve(config_.alpn_protocols->size() + 1);
-        for (const auto& p : *config_.alpn_protocols) {
+    if (!config_.alpn_protocols.empty()) {
+        alpn_list_.reserve(config_.alpn_protocols.size() + 1);
+        for (const auto& p : config_.alpn_protocols) {
             if (p.empty()) return false;
             alpn_list_.push_back(p.c_str());
         }

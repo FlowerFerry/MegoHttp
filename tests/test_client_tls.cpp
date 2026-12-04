@@ -300,9 +300,12 @@ TEST_CASE("https requests advertise ALPN http/1.1 by default", "[tls][client][al
 
     ClientOptions opt = https_options(srv.port());
     // This test never assigns alpn_protocols: the HTTP scenario default must
-    // reach the wire as http/1.1. The option stays unset (nullopt); the
-    // end-to-end assertion below is what proves the default was applied.
-    CHECK(!opt.tls.alpn_protocols.has_value());
+    // already be http/1.1. The end-to-end assertion below proves it reached
+    // the wire.
+    CHECK(opt.tls.alpn_protocols.size() == 1);
+    if (!opt.tls.alpn_protocols.empty()) {
+        CHECK(opt.tls.alpn_protocols[0] == string("http/1.1"));
+    }
 
     Client c(opt);
     Request req(Method::Get, to_s(url_for(srv.port())));
@@ -328,11 +331,10 @@ TEST_CASE("clearing alpn_protocols suppresses ALPN on the wire", "[tls][client][
     REQUIRE(srv.start("server-cert.pem", "server-key.pem", extra.c_str()));
 
     ClientOptions opt = https_options(srv.port());
-    // An engaged empty list is the explicit "send no ALPN" state; nullopt would
-    // mean "use the HTTP default" and must not be conflated with it.
-    opt.tls.alpn_protocols = std::vector<string>{};
-    CHECK(opt.tls.alpn_protocols.has_value());
-    CHECK(opt.tls.alpn_protocols->empty());
+    // clear() is the documented way to suppress the default; it must survive to
+    // the wire unchanged (nothing re-fills the list at connect time).
+    opt.tls.alpn_protocols.clear();
+    CHECK(opt.tls.alpn_protocols.empty());
 
     Client c(opt);
     Request req(Method::Get, to_s(url_for(srv.port())));
@@ -344,6 +346,24 @@ TEST_CASE("clearing alpn_protocols suppresses ALPN on the wire", "[tls][client][
     REQUIRE(wait_until([&] { return read_first_line(log, &line); }));
     CHECK(line.empty());
     std::remove(log.c_str());
+}
+
+TEST_CASE("AlpnProtocols keeps the vector-shaped public API", "[tls][alpn][compat]") {
+    // Compatibility guard: ALPN is a plain std::vector<string>, so the
+    // pre-existing spellings must still compile and keep their meaning.
+    TlsConfig c;
+    c.alpn_protocols.push_back(string("http/1.1"));
+    CHECK(c.alpn_protocols.size() == 1);
+
+    c.alpn_protocols.clear();
+    CHECK(c.alpn_protocols.empty());
+
+    c.alpn_protocols = {};
+    CHECK(c.alpn_protocols.empty());
+
+    c.alpn_protocols.push_back(string("http/1.1"));
+    c.alpn_protocols = std::vector<string>{string("http/1.1")};
+    CHECK(c.alpn_protocols.size() == 1);
 }
 
 TEST_CASE("https refuses an ALPN list that names h2", "[tls][client][alpn]") {

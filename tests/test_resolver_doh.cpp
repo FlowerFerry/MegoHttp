@@ -164,7 +164,10 @@ DohOptions doh_options_for(uint16_t port, DohMethod method = DohMethod::Post) {
     o.endpoint_url = string(("https://localhost:" + std::to_string(port) + "/dns-query").c_str());
     o.bootstrap_ip = string("127.0.0.1");   // strict bootstrap: no system DNS
     o.method = method;
-    TlsConfig cfg;
+    // The DoH request is an HTTP handshake: start from the HTTP TLS defaults
+    // (http/1.1) and add the local CA. A caller that provides its own
+    // TlsConfig can still clear alpn_protocols to send none.
+    TlsConfig cfg = http_tls_config();
     cfg.hostname = string("localhost");
     cfg.ca_file = string(fixture("ca.pem").c_str());
     o.tls = cfg;

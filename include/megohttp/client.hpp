@@ -162,13 +162,12 @@ namespace megohttp {
         // forbids one object silently driving both identities).
         // Left at its defaults, the backend's platform trust store is used.
         //
-        // ALPN: left unset, the HTTP handshake scenarios resolve it to
-        // http/1.1 at connect time (this library speaks only HTTP/1.1, so
-        // offering h2/h3 would promise something it cannot do — task book
-        // 9.1). WSS and the internal DoH client reuse this field. Assign
-        // alpn_protocols to override (http/1.1 only) or to an engaged empty
-        // vector to send no ALPN at all.
-        TlsConfig tls;
+        // ALPN starts as http/1.1 (http_tls_config): this library speaks only
+        // HTTP/1.1, so offering h2/h3 would promise something it cannot do
+        // (task book 9.1). WSS and the internal DoH client reuse this field.
+        // Assign alpn_protocols to override (http/1.1 only) or clear() it to
+        // send no ALPN; the connection sites never re-fill it.
+        TlsConfig tls = http_tls_config();
 
         // Rejects any duration that cannot be represented as a timer deadline.
         // Called by the Client constructor so a bad option fails immediately

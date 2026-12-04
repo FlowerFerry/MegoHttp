@@ -397,7 +397,6 @@ namespace megohttp {
                                string("proxy ALPN may only advertise http/1.1")});
                     return;
                 }
-                cfg.alpn_protocols = effective_http_alpn(cfg.alpn_protocols);
                 if (cfg.hostname.empty()) cfg.hostname = proxy.proxy.host;
                 auto tls = make_tls_stream(std::move(stream), cfg);
                 if (!tls) {

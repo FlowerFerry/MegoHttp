@@ -2822,8 +2822,6 @@ namespace megohttp {
                                          string("proxy ALPN may only advertise http/1.1")});
                         return;
                     }
-                    st->proxy_tls_config.alpn_protocols =
-                        effective_http_alpn(st->proxy_tls_config.alpn_protocols);
                     // The proxy's own identity drives SNI and the certificate
                     // check; the target's name must never be used here, which
                     // would validate the proxy as if it were the origin.
@@ -3688,7 +3686,6 @@ namespace megohttp {
                                string("HTTP ALPN may only advertise http/1.1")});
                 return;
             }
-            cfg.alpn_protocols = effective_http_alpn(cfg.alpn_protocols);
             // Hostname drives both SNI and the certificate identity check, so it
             // must be the URL host -- never the resolved address.
             cfg.hostname = st->request.parsed_url()->host;
@@ -4072,8 +4069,6 @@ namespace megohttp {
                                                         string("HTTP ALPN may only advertise http/1.1")});
                                              return;
                                          }
-                                         cfg.alpn_protocols =
-                                             effective_http_alpn(cfg.alpn_protocols);
                                          if (cfg.hostname.empty()) {
                                              cfg.hostname = to_string(to_view(u.host));
                                          }
