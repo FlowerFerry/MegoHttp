@@ -1,0 +1,1655 @@
+name: cross-platform
+
+# Cross-compile-only checks do not claim runtime evidence. The task book's
+# matrix distinguishes compile-only, cross-compile-only, native runtime and
+# local-service integration; these jobs provide the first two categories.
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-cross:
+    name: Android arm64 | asio + tls-none + std | features off | cross-compile only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Install Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: true
+
+      - name: Configure and compile Android smoke target
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          cmake -S tests/cross_compile -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/toolchains/android-ndk.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-21 \
+            -DMEGOHTTP_SOURCE_DIR="$GITHUB_WORKSPACE"
+          cmake --build build-android --verbose
+          ls -l build-android/libmegohttp_cross_smoke.a
+
+  ios-cross:
+    name: iOS arm64 | asio + tls-none + std | features off | cross-compile only
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Show toolchain versions
+        run: |
+          cmake --version
+          xcodebuild -version
+
+      - name: Configure and compile iOS smoke target
+        run: |
+          cmake -S tests/cross_compile -B build-ios -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/toolchains/ios.cmake" \
+            -DMEGOHTTP_SOURCE_DIR="$GITHUB_WORKSPACE"
+          cmake --build build-ios --config Release --target megohttp_cross_smoke
+          ls -l build-ios/Release-iphoneos/libmegohttp_cross_smoke.a
+
+  macos-trust:
+    name: macOS arm64 | asio + tls-none + std | features off | trust test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Install header-only dependency
+        run: brew install fmt
+
+      - name: Build and run the trust test
+        run: |
+          cmake -S . -B build-macos-trust -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_TLS_NONE=ON \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix fmt)"
+          cmake --build build-macos-trust --target test_tls_trust -j2
+          ./build-macos-trust/tests/test_tls_trust
+
+  windows-msvc:
+    name: Windows MSVC ${{ matrix.arch }} | asio + tls-none + std | features off | build + full test
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Select MSVC ${{ matrix.arch }}
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Build pinned fmt
+        shell: bash
+        run: |
+          cmake -S deps/fmt-12.1.0 -B fmt-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="${GITHUB_WORKSPACE}/fmt-install"
+          cmake --build fmt-build --target install -j 2
+
+      - name: Configure MegoHttp
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/fmt-install" \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_TLS_NONE=ON \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_ENABLE_COROUTINES=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 2
+
+      - name: Run tests
+        shell: bash
+        run: |
+          ctest --test-dir build --output-on-failure
+
+  linux-native:
+    name: Linux ${{ matrix.name }} | asio + tls-none + std | features off | build + 8-suite test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC x64
+            cxx: g++
+            arch: x64
+            cxx_flags: ""
+          - name: GCC x86
+            cxx: g++
+            arch: x86
+            cxx_flags: "-m32"
+          - name: Clang x64
+            cxx: clang++
+            arch: x64
+            cxx_flags: ""
+          - name: Clang x86
+            cxx: clang++
+            arch: x86
+            cxx_flags: "-m32"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ clang g++-multilib
+
+      - name: Build pinned fmt
+        run: |
+          cmake -S deps/fmt-12.1.0 -B fmt-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.cxx_flags }}" \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="${PWD}/fmt-install"
+          cmake --build fmt-build --target install -j 2
+
+      - name: Configure MegoHttp
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.cxx_flags }}" \
+            -DCMAKE_PREFIX_PATH="${PWD}/fmt-install" \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_TLS_NONE=ON \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_ENABLE_COROUTINES=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build --target \
+            test_core test_http test_client test_dns_wire test_content_type \
+            test_content_range test_multipart test_multipart_response -j 2
+
+      - name: Run core tests
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 240 \
+            -R '^(test_core|test_http|test_client|test_dns_wire|test_content_type|test_content_range|test_multipart|test_multipart_response)$'
+
+  # ---------------------------------------------------------------------------
+  # Full-feature native builds (compile coverage for every platform branch).
+  #
+  # The jobs above deliberately compile the portable core only. These turn on
+  # everything — libuv, OpenSSL/mbedTLS, gzip/brotli, SSE, WebSocket(+deflate),
+  # DoT/DoH — and compile the whole test tree as well, so the non-Windows code
+  # paths are built instead of merely parsed.
+  #
+  # They do NOT run the suite. The Python fixtures that serve proxies, DoT/DoH
+  # endpoints and two-layer TLS spawn processes through Windows APIs
+  # (`tests/proxy_server_fixture.hpp` is a stub off Windows), so a full ctest
+  # here would fail for harness reasons, not library reasons. Runtime coverage
+  # stays with `linux-native` (portable core) until those fixtures get POSIX
+  # spawn/kill support. Evidence category: compile-only.
+  # ---------------------------------------------------------------------------
+
+  linux-full-libuv:
+    name: Linux GCC x64 | libuv + openssl + std | all features | build + install/consumer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout libuv 1.53.0
+        uses: actions/checkout@v4
+        with:
+          repository: libuv/libuv
+          ref: v1.53.0
+          path: deps/libuv-1.53.0
+          fetch-depth: 1
+
+      - name: Checkout brotli 1.1.0
+        uses: actions/checkout@v4
+        with:
+          repository: google/brotli
+          ref: v1.1.0
+          path: deps/brotli-1.1.0
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev zlib1g-dev
+
+      - name: Build libuv and brotli into the layout CMake expects
+        run: |
+          cmake -S deps/libuv-1.53.0 -B deps/libuv-1.53.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLIBUV_BUILD_SHARED=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/libuv-1.53.0/build_mingw"
+          cmake --build deps/libuv-1.53.0/build_mingw -j 4
+          cmake -S deps/brotli-1.1.0 -B deps/brotli-1.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBROTLI_DISABLE_TESTS=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/brotli-1.1.0/build_mingw"
+          cmake --build deps/brotli-1.1.0/build_mingw -j 4
+          ls -l deps/libuv-1.53.0/build_mingw/libuv*.a
+          ls -l deps/brotli-1.1.0/build_mingw/libbrotli*.a
+
+      - name: Configure and build (libuv + OpenSSL, every optional feature on)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=ON \
+            -DMGHTTP_BACKEND_ASIO=OFF \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=ON \
+            -DMGHTTP_ENABLE_BROTLI=ON \
+            -DMGHTTP_ENABLE_SSE=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=ON \
+            -DMGHTTP_ENABLE_DOT=ON \
+            -DMGHTTP_ENABLE_DOH=ON \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+      - name: Install the package and consume it with find_package
+        run: |
+          cmake --install build --prefix "$PWD/install"
+          cmake -S tests/consumer -B consumer-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/install"
+          cmake --build consumer-build -j 4
+          ./consumer-build/consumer
+
+  linux-full-asio-mbedtls:
+    name: Linux GCC x64 | asio + mbedtls + std | all features | build only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Checkout mbedTLS 3.6.7
+        uses: actions/checkout@v4
+        with:
+          repository: Mbed-TLS/mbedtls
+          ref: v3.6.7
+          path: deps/mbedtls-3.6.7
+          fetch-depth: 1
+          # mbedTLS 3.6.7 vendors its build helpers as submodules: `framework`
+          # provides the `mbedtls_framework` Python package that scripts/config.py
+          # imports, and the top-level CMakeLists aborts without it. A plain
+          # checkout leaves deps/mbedtls-3.6.7/framework empty, which surfaces as
+          # ModuleNotFoundError and then a confusing "CMakeLists.txt not found".
+          submodules: recursive
+
+      - name: Checkout brotli 1.1.0
+        uses: actions/checkout@v4
+        with:
+          repository: google/brotli
+          ref: v1.1.0
+          path: deps/brotli-1.1.0
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ zlib1g-dev
+
+      - name: Build mbedTLS and brotli into the layout CMake expects
+        run: |
+          cmake -S deps/mbedtls-3.6.7 -B deps/mbedtls-3.6.7/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/mbedtls-3.6.7/build_mingw/library"
+          cmake --build deps/mbedtls-3.6.7/build_mingw -j 4
+          cmake -S deps/brotli-1.1.0 -B deps/brotli-1.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBROTLI_DISABLE_TESTS=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/brotli-1.1.0/build_mingw"
+          cmake --build deps/brotli-1.1.0/build_mingw -j 4
+          ls -l deps/mbedtls-3.6.7/build_mingw/library/libmbed*.a
+
+      - name: Configure and build (Asio + mbedTLS, every optional feature on)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=ON \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=ON \
+            -DMGHTTP_ENABLE_BROTLI=ON \
+            -DMGHTTP_ENABLE_SSE=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=ON \
+            -DMGHTTP_ENABLE_DOT=ON \
+            -DMGHTTP_ENABLE_DOH=ON \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+  linux-full-memestring:
+    name: Linux GCC x64 | libuv + openssl + memestring | all features | build only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout libuv 1.53.0
+        uses: actions/checkout@v4
+        with:
+          repository: libuv/libuv
+          ref: v1.53.0
+          path: deps/libuv-1.53.0
+          fetch-depth: 1
+
+      - name: Checkout brotli 1.1.0
+        uses: actions/checkout@v4
+        with:
+          repository: google/brotli
+          ref: v1.1.0
+          path: deps/brotli-1.1.0
+          fetch-depth: 1
+
+      # MemeString has no 0.0.5 tag upstream (latest is v0.0.4-alpha), so this
+      # tracks the default branch. If it drifts, pin the commit whose headers
+      # match the vendored copy instead.
+      - name: Checkout MemeString
+        uses: actions/checkout@v4
+        with:
+          repository: FlowerFerry/MemeString
+          # Pinned, not the default branch: upstream's default is `main`, which
+          # predates the `<string.h>` include in src/meme_buffer.c (commit
+          # 3ad4ca5). GCC 14+ makes an implicit `strlen`/`memcpy` declaration an
+          # error, so building `main` fails before our code is even compiled.
+          # This SHA is the develop tip this library is developed against; bump
+          # it deliberately when MemeString advances.
+          ref: ba390b2e2f2c635f77c09633462acbdd69cba404
+          path: deps/MemeString
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev zlib1g-dev
+
+      - name: Build libuv, brotli and MemeString
+        run: |
+          cmake -S deps/libuv-1.53.0 -B deps/libuv-1.53.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLIBUV_BUILD_SHARED=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/libuv-1.53.0/build_mingw"
+          cmake --build deps/libuv-1.53.0/build_mingw -j 4
+          cmake -S deps/brotli-1.1.0 -B deps/brotli-1.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBROTLI_DISABLE_TESTS=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/brotli-1.1.0/build_mingw"
+          cmake --build deps/brotli-1.1.0/build_mingw -j 4
+          cmake -S deps/MemeString -B deps/MemeString/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build deps/MemeString/build -j 4
+          find deps/MemeString/build -maxdepth 2 -name 'libmeme_string*' -print
+          cp -v deps/MemeString/build/libmeme_string.so deps/MemeString/libmeme_string.so
+
+      - name: Configure and build (libuv + OpenSSL + MemeString layer)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=ON \
+            -DMGHTTP_BACKEND_ASIO=OFF \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=ON \
+            -DMEMESTRING_RUNTIME="$PWD/deps/MemeString/libmeme_string.so" \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=ON \
+            -DMGHTTP_ENABLE_BROTLI=ON \
+            -DMGHTTP_ENABLE_SSE=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=ON \
+            -DMGHTTP_ENABLE_DOT=ON \
+            -DMGHTTP_ENABLE_DOH=ON \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+  macos-full:
+    name: macOS arm64 | libuv + openssl + std | all features | build only
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout libuv 1.53.0
+        uses: actions/checkout@v4
+        with:
+          repository: libuv/libuv
+          ref: v1.53.0
+          path: deps/libuv-1.53.0
+          fetch-depth: 1
+
+      - name: Checkout brotli 1.1.0
+        uses: actions/checkout@v4
+        with:
+          repository: google/brotli
+          ref: v1.1.0
+          path: deps/brotli-1.1.0
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: brew install ninja openssl@3
+
+      - name: Build libuv and brotli into the layout CMake expects
+        run: |
+          cmake -S deps/libuv-1.53.0 -B deps/libuv-1.53.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLIBUV_BUILD_SHARED=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/libuv-1.53.0/build_mingw"
+          cmake --build deps/libuv-1.53.0/build_mingw -j 4
+          cmake -S deps/brotli-1.1.0 -B deps/brotli-1.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBROTLI_DISABLE_TESTS=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/brotli-1.1.0/build_mingw"
+          cmake --build deps/brotli-1.1.0/build_mingw -j 4
+          ls -l deps/libuv-1.53.0/build_mingw/libuv*.a
+          ls -l deps/brotli-1.1.0/build_mingw/libbrotli*.a
+
+      - name: Configure and build (libuv + OpenSSL, every optional feature on)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix openssl@3)" \
+            -DMGHTTP_BACKEND_LIBUV=ON \
+            -DMGHTTP_BACKEND_ASIO=OFF \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=ON \
+            -DMGHTTP_ENABLE_BROTLI=ON \
+            -DMGHTTP_ENABLE_SSE=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=ON \
+            -DMGHTTP_ENABLE_DOT=ON \
+            -DMGHTTP_ENABLE_DOH=ON \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+  # ---------------------------------------------------------------------------
+  # Remaining axis coverage: the MSVC all-feature build, C++20/coroutines, uvw,
+  # the full backend x TLS x string matrix, and a sanitizer run.
+  #
+  # Job-name convention (used everywhere in this file):
+  #   <platform> <toolchain> | <backend> + <tls> + <string> | <features> | <scope>
+  # so the enabled combination is readable without opening the file.
+  # ---------------------------------------------------------------------------
+
+  windows-full:
+    name: Windows MSVC x64 | libuv + mbedtls + std | all features | build + full test
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/build_msvc/Release/fmt.lib),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        shell: bash
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_msvc \
+            -G "Visual Studio 17 2022" -A x64 \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_msvc"
+          cmake --build deps/fmt-12.1.0/build_msvc --config Release -j 4
+
+      - name: Checkout libuv 1.53.0
+        uses: actions/checkout@v4
+        with:
+          repository: libuv/libuv
+          ref: v1.53.0
+          path: deps/libuv-1.53.0
+          fetch-depth: 1
+
+      - name: Checkout zlib 1.3.1
+        uses: actions/checkout@v4
+        with:
+          repository: madler/zlib
+          ref: v1.3.1
+          path: deps/zlib-1.3.1
+          fetch-depth: 1
+
+      - name: Checkout brotli 1.1.0
+        uses: actions/checkout@v4
+        with:
+          repository: google/brotli
+          ref: v1.1.0
+          path: deps/brotli-1.1.0
+          fetch-depth: 1
+
+      - name: Checkout mbedTLS 3.6.7
+        uses: actions/checkout@v4
+        with:
+          repository: Mbed-TLS/mbedtls
+          ref: v3.6.7
+          path: deps/mbedtls-3.6.7
+          fetch-depth: 1
+          # mbedTLS 3.6.7 vendors its build helpers as submodules: `framework`
+          # provides the `mbedtls_framework` Python package that scripts/config.py
+          # imports, and the top-level CMakeLists aborts without it. A plain
+          # checkout leaves deps/mbedtls-3.6.7/framework empty, which surfaces as
+          # ModuleNotFoundError and then a confusing "CMakeLists.txt not found".
+          submodules: recursive
+
+      - name: Select MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build the pinned dependencies (VS generator, Release)
+        shell: bash
+        run: |
+          set -e
+          cmake -S deps/libuv-1.53.0 -B deps/libuv-1.53.0/build_msvc \
+            -G "Visual Studio 17 2022" -A x64 -DLIBUV_BUILD_SHARED=OFF
+          cmake --build deps/libuv-1.53.0/build_msvc --config Release -j 4
+          cmake -S deps/zlib-1.3.1 -B deps/zlib-1.3.1/build_msvc \
+            -G "Visual Studio 17 2022" -A x64
+          cmake --build deps/zlib-1.3.1/build_msvc --config Release -j 4
+          cmake -S deps/brotli-1.1.0 -B deps/brotli-1.1.0/build_msvc \
+            -G "Visual Studio 17 2022" -A x64 -DBROTLI_DISABLE_TESTS=ON \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build deps/brotli-1.1.0/build_msvc --config Release -j 4
+          cmake -S deps/mbedtls-3.6.7 -B deps/mbedtls-3.6.7/build_msvc \
+            -G "Visual Studio 17 2022" -A x64 \
+            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF
+          cmake --build deps/mbedtls-3.6.7/build_msvc --config Release -j 4
+          ls deps/libuv-1.53.0/build_msvc/Release/libuv.lib
+          ls deps/zlib-1.3.1/build_msvc/Release/zlibstatic.lib
+          ls deps/brotli-1.1.0/build_msvc/Release/brotlidec.lib
+          ls deps/mbedtls-3.6.7/build_msvc/library/Release/mbedtls.lib
+
+      - name: Install Python TLS/crypto/websocket test helpers
+        shell: bash
+        run: python -m pip install --quiet cryptography websockets
+
+      - name: Generate TLS fixtures
+        shell: bash
+        run: python tests/gen_tls_fixtures.py tests/tls_fixtures
+
+      - name: Configure and build (libuv + mbedTLS, every optional feature on)
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=ON \
+            -DMGHTTP_BACKEND_ASIO=OFF \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=ON \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=ON \
+            -DMGHTTP_ENABLE_BROTLI=ON \
+            -DMGHTTP_ENABLE_SSE=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=ON \
+            -DMGHTTP_ENABLE_DOT=ON \
+            -DMGHTTP_ENABLE_DOH=ON \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+      - name: Run the whole suite
+        shell: bash
+        run: ctest --test-dir build --output-on-failure
+
+  linux-cxx20:
+    name: Linux C++20 GCC x64 | asio + openssl + std | coroutines on | build + test_task
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev gdb
+
+      - name: Configure and build (C++20, coroutines on)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_ENABLE_COROUTINES=ON \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+      - name: Run the coroutine suite
+        run: |
+          # Bound and case-visible. This step once sat 30 minutes: the binary had
+          # no timeout, and Catch2's stdout is block-buffered when redirected, so
+          # a hung case produced no output at all. `-s` prints the case header
+          # BEFORE the case runs, so the last header names the hang.
+          set +e
+          stdbuf -oL -eL timeout -s TERM 180 \
+            ./build/tests/test_task -s --order lex --colour-mode none
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # A SIGSEGV in a detached-thread coroutine case leaves no useful
+            # Catch2 output. Re-run under gdb so the next failure carries a
+            # real backtrace instead of another guess.
+            echo "::group::test_task gdb backtrace"
+            timeout -s TERM 120 gdb -batch -ex run -ex "thread apply all bt" \
+              --args ./build/tests/test_task || true
+            echo "::endgroup::"
+          fi
+          exit "$rc"
+  # -------------------------------------------------------------------------
+  # Runtime coverage beyond TLS_NONE. The TLS/proxy suites drive real Python
+  # servers; their fixtures were Windows-shaped until the process helpers got
+  # a POSIX path (kill by pid from the READY banner, shutdown() before close
+  # on listening sockets). This job is the first Linux run of those suites.
+  # -------------------------------------------------------------------------
+  linux-tls-runtime:
+    name: Linux GCC x64 | asio + openssl + std | sse+ws on | build + TLS/proxy suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Build pinned fmt
+        run: |
+          cmake -S deps/fmt-12.1.0 -B fmt-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="${PWD}/fmt-install"
+          cmake --build fmt-build --target install -j 2
+
+      - name: Install toolchain and OpenSSL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev python3 zlib1g-dev libbrotli-dev
+
+      - name: Install Python crypto helper and generate the TLS fixtures
+        run: |
+          python3 -m pip install --quiet cryptography
+          python3 tests/gen_tls_fixtures.py tests/tls_fixtures
+
+      - name: Configure MegoHttp (Asio + OpenSSL)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PWD}/fmt-install" \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+
+      - name: Build the TLS and proxy suites
+        run: |
+          cmake --build build --target \
+            test_tls_stream test_client_tls test_tls_layering \
+            test_client_proxy test_tls_trust -j 2
+
+      - name: Run them (line-buffered, per-binary bound)
+        run: |
+          status=0
+          for exe in test_tls_stream test_client_tls test_tls_layering \
+                     test_client_proxy test_tls_trust; do
+            echo "=== $exe"
+            stdbuf -oL -eL timeout -s TERM 240 \
+              "./build/tests/$exe" -s --order lex --colour-mode none || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::error::$exe exited with $status (124 = timeout)"
+              exit "$status"
+            fi
+          done
+
+  # -------------------------------------------------------------------------
+  # Native arm64 runtime. GitHub's public arm64 runner (ubuntu-24.04-arm) lets
+  # the portable core run on a real ARM CPU instead of only cross-compiling it.
+  # -------------------------------------------------------------------------
+  linux-arm64:
+    name: Linux arm64 | asio + tls-none + std | features off | build + 8-suite test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Build pinned fmt
+        run: |
+          cmake -S deps/fmt-12.1.0 -B fmt-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="${PWD}/fmt-install"
+          cmake --build fmt-build --target install -j 2
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++
+
+      - name: Configure MegoHttp
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PWD}/fmt-install" \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_TLS_NONE=ON \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_ENABLE_COROUTINES=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build --target \
+            test_core test_http test_client test_dns_wire test_content_type \
+            test_content_range test_multipart test_multipart_response -j 2
+
+      - name: Run the portable suites
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 240 \
+            -R '^(test_core|test_http|test_client|test_dns_wire|test_content_type|test_content_range|test_multipart|test_multipart_response)$'
+
+  linux-uvw:
+    name: Linux GCC x64 | libuv + openssl + std | uvw on | build only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout libuv 1.53.0
+        uses: actions/checkout@v4
+        with:
+          repository: libuv/libuv
+          ref: v1.53.0
+          path: deps/libuv-1.53.0
+          fetch-depth: 1
+
+      - name: Checkout uvw 3.4.0
+        uses: actions/checkout@v4
+        with:
+          repository: skypjack/uvw
+          ref: v3.4.0_libuv_v1.48
+          path: deps/uvw-3.4.0_libuv_v1.48
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev
+
+      - name: Build libuv
+        run: |
+          cmake -S deps/libuv-1.53.0 -B deps/libuv-1.53.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLIBUV_BUILD_SHARED=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/libuv-1.53.0/build_mingw"
+          cmake --build deps/libuv-1.53.0/build_mingw -j 4
+
+      - name: Configure and build (uvw on)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=ON \
+            -DMGHTTP_BACKEND_ASIO=OFF \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=ON \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+  linux-axis-matrix:
+    name: Linux GCC x64 | ${{ matrix.backend }} + ${{ matrix.tls }} + ${{ matrix.string }} | sse+ws, codecs off | build only
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { backend: libuv, tls: none,    string: std,       dotdoh: OFF }
+          - { backend: libuv, tls: none,    string: memestring, dotdoh: OFF }
+          - { backend: libuv, tls: mbedtls, string: std,       dotdoh: ON }
+          - { backend: libuv, tls: mbedtls, string: memestring, dotdoh: ON }
+          - { backend: asio,  tls: none,    string: std,       dotdoh: OFF }
+          - { backend: asio,  tls: none,    string: memestring, dotdoh: OFF }
+          - { backend: asio,  tls: openssl, string: memestring, dotdoh: ON }
+          - { backend: asio,  tls: mbedtls, string: memestring, dotdoh: ON }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Checkout libuv 1.53.0
+        if: matrix.backend == 'libuv'
+        uses: actions/checkout@v4
+        with:
+          repository: libuv/libuv
+          ref: v1.53.0
+          path: deps/libuv-1.53.0
+          fetch-depth: 1
+
+      - name: Checkout mbedTLS 3.6.7
+        if: matrix.tls == 'mbedtls'
+        uses: actions/checkout@v4
+        with:
+          repository: Mbed-TLS/mbedtls
+          ref: v3.6.7
+          path: deps/mbedtls-3.6.7
+          fetch-depth: 1
+          # mbedTLS 3.6.7 vendors its build helpers as submodules: `framework`
+          # provides the `mbedtls_framework` Python package that scripts/config.py
+          # imports, and the top-level CMakeLists aborts without it. A plain
+          # checkout leaves deps/mbedtls-3.6.7/framework empty, which surfaces as
+          # ModuleNotFoundError and then a confusing "CMakeLists.txt not found".
+          submodules: recursive
+
+      - name: Checkout MemeString
+        if: matrix.string == 'memestring'
+        uses: actions/checkout@v4
+        with:
+          repository: FlowerFerry/MemeString
+          # Same pin as the linux-full-memestring job: `main` (the upstream
+          # default) lacks the `<string.h>` include that GCC 14+ needs.
+          ref: ba390b2e2f2c635f77c09633462acbdd69cba404
+          path: deps/MemeString
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev
+
+      - name: Build libuv
+        if: matrix.backend == 'libuv'
+        run: |
+          cmake -S deps/libuv-1.53.0 -B deps/libuv-1.53.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLIBUV_BUILD_SHARED=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/libuv-1.53.0/build_mingw"
+          cmake --build deps/libuv-1.53.0/build_mingw -j 4
+
+      - name: Build mbedTLS
+        if: matrix.tls == 'mbedtls'
+        run: |
+          cmake -S deps/mbedtls-3.6.7 -B deps/mbedtls-3.6.7/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/mbedtls-3.6.7/build_mingw/library"
+          cmake --build deps/mbedtls-3.6.7/build_mingw -j 4
+
+      - name: Build MemeString
+        if: matrix.string == 'memestring'
+        run: |
+          cmake -S deps/MemeString -B deps/MemeString/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build deps/MemeString/build -j 4
+          cp -v deps/MemeString/build/libmeme_string.so deps/MemeString/libmeme_string.so
+
+      - name: Configure and build the axis combination
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=${{ matrix.backend == 'libuv' && 'ON' || 'OFF' }} \
+            -DMGHTTP_BACKEND_ASIO=${{ matrix.backend == 'asio' && 'ON' || 'OFF' }} \
+            -DMGHTTP_TLS_NONE=${{ matrix.tls == 'none' && 'ON' || 'OFF' }} \
+            -DMGHTTP_TLS_OPENSSL=${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }} \
+            -DMGHTTP_TLS_MBEDTLS=${{ matrix.tls == 'mbedtls' && 'ON' || 'OFF' }} \
+            -DMGHTTP_USE_MEMESTRING=${{ matrix.string == 'memestring' && 'ON' || 'OFF' }} \
+            -DMEMESTRING_RUNTIME="$PWD/deps/MemeString/libmeme_string.so" \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=${{ matrix.dotdoh }} \
+            -DMGHTTP_ENABLE_DOH=${{ matrix.dotdoh }} \
+            -DMGHTTP_BUILD_TESTS=OFF \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4
+
+  linux-sanitizer:
+    name: Linux Clang x64 | asio + tls-none + std | asan+ubsan, ${{ matrix.group }} | build + test
+    runs-on: ubuntu-latest
+    # One suite group per job. The single-job form ran 4h50m once: the whole
+    # build was 6.7 min, then one ctest step sat for 282 min with no per-test
+    # bound, so a hanging binary was indistinguishable from a slow one. The
+    # split plus `ctest --timeout` names the suite in the job name and fails
+    # it in minutes instead of hours.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: core
+            targets: test_core
+          - group: http
+            targets: test_http
+          - group: dns-content
+            targets: test_dns_wire test_content_type test_content_range
+          - group: multipart
+            targets: test_multipart test_multipart_response
+          - group: client
+            targets: test_client
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build clang
+
+      - name: Configure and build ${{ matrix.group }} with ASan + UBSan
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DMGHTTP_BACKEND_LIBUV=OFF \
+            -DMGHTTP_BACKEND_ASIO=ON \
+            -DMGHTTP_TLS_NONE=ON \
+            -DMGHTTP_TLS_OPENSSL=OFF \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET=OFF \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=OFF \
+            -DMGHTTP_ENABLE_DOT=OFF \
+            -DMGHTTP_ENABLE_DOH=OFF \
+            -DMGHTTP_BUILD_TESTS=ON \
+            -DMGHTTP_BUILD_EXAMPLES=OFF
+          cmake --build build --target ${{ matrix.targets }} -j 4
+
+      - name: Run ${{ matrix.group }} under the sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          # Run each binary directly, line-buffered and bounded by `timeout`.
+          # ctest buffers the child's stdout, so its 240 s kill produced an
+          # empty log and no clue which case hung. Catch2 with `-s` prints a
+          # case header BEFORE running the case, so the last header in the log
+          # is the hanging case; `--order lex` makes that reproducible.
+          status=0
+          for exe in ${{ matrix.targets }}; do
+            echo "=== $exe"
+            stdbuf -oL -eL timeout -s TERM 150 \
+              "./build/tests/$exe" -s --order lex --colour-mode none || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::error::$exe exited with $status (124 = timeout)"
+              exit "$status"
+            fi
+          done
+
+  linux-examples:
+    name: Linux GCC x64 | libuv + openssl + std | examples on | build + run offline examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      # `megohttp` links the COMPILED fmt library (deps/fmt-*/<dep-build>/libfmt.a),
+      # not just its headers; a header-only checkout leaves configure failing with
+      # "fmt is required but was not found". Build it into the layout CMake reads.
+      - name: Build pinned fmt into the deps layout CMake expects
+        run: |
+          cmake -S deps/fmt-12.1.0 -B deps/fmt-12.1.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/fmt-12.1.0/build_mingw"
+          cmake --build deps/fmt-12.1.0/build_mingw -j 2
+
+      - name: Checkout libuv 1.53.0
+        uses: actions/checkout@v4
+        with:
+          repository: libuv/libuv
+          ref: v1.53.0
+          path: deps/libuv-1.53.0
+          fetch-depth: 1
+
+      - name: Install toolchain and TLS fixture dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build g++ libssl-dev
+          python3 -m pip install --quiet cryptography
+
+      - name: Build libuv
+        run: |
+          cmake -S deps/libuv-1.53.0 -B deps/libuv-1.53.0/build_mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLIBUV_BUILD_SHARED=OFF \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/deps/libuv-1.53.0/build_mingw"
+          cmake --build deps/libuv-1.53.0/build_mingw -j 4
+
+      - name: Build the examples (every feature that needs no extra dependency)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGHTTP_BACKEND_LIBUV=ON \
+            -DMGHTTP_BACKEND_ASIO=OFF \
+            -DMGHTTP_TLS_OPENSSL=ON \
+            -DMGHTTP_TLS_MBEDTLS=OFF \
+            -DMGHTTP_TLS_NONE=OFF \
+            -DMGHTTP_USE_MEMESTRING=OFF \
+            -DMGHTTP_USE_UVW=OFF \
+            -DMGHTTP_ENABLE_GZIP=OFF \
+            -DMGHTTP_ENABLE_BROTLI=OFF \
+            -DMGHTTP_ENABLE_SSE=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET=ON \
+            -DMGHTTP_ENABLE_WEBSOCKET_DEFLATE=ON \
+            -DMGHTTP_ENABLE_DOT=ON \
+            -DMGHTTP_ENABLE_DOH=ON \
+            -DMGHTTP_BUILD_TESTS=OFF \
+            -DMGHTTP_BUILD_EXAMPLES=ON
+          cmake --build build -j 4
+          ls build/examples
+
+      - name: Run the plain-HTTP examples
+        run: |
+          set -e
+          python3 -m http.server 8080 --bind 127.0.0.1 > http.log 2>&1 &
+          for i in $(seq 1 50); do
+            if python3 -c "import socket;socket.create_connection(('127.0.0.1',8080),1)" 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          ./build/examples/megohttp_example_sync_get http://127.0.0.1:8080/README.md
+          ./build/examples/megohttp_example_future_get http://127.0.0.1:8080/README.md
+          ./build/examples/megohttp_example_stream_download http://127.0.0.1:8080/README.md out.bin
+          cmp README.md out.bin
+          ./build/examples/megohttp_example_external_libuv_loop http://127.0.0.1:8080/README.md
+
+      - name: Run the SSE example against the bundled server
+        run: |
+          set -e
+          python3 examples/servers/sse_server.py 8081 > sse.log 2>&1 &
+          for i in $(seq 1 50); do
+            if python3 -c "import socket;socket.create_connection(('127.0.0.1',8081),1)" 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          ./build/examples/megohttp_example_sse_client http://127.0.0.1:8081/events 3
+
+      - name: Run the WebSocket example against the bundled echo server
+        run: |
+          set -e
+          python3 examples/servers/ws_echo_server.py 8082 > ws.log 2>&1 &
+          for i in $(seq 1 50); do
+            if python3 -c "import socket;socket.create_connection(('127.0.0.1',8082),1)" 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          ./build/examples/megohttp_example_websocket_echo ws://127.0.0.1:8082/chat
+
+      - name: Run the encrypted-DNS examples against the TLS fixtures
+        run: |
+          set -e
+          python3 tests/gen_tls_fixtures.py tests/tls_fixtures
+          python3 tests/dot_test_server.py --cert tests/tls_fixtures/server-cert.pem \
+            --key tests/tls_fixtures/server-key.pem > dot.log 2>&1 &
+          python3 tests/doh_test_server.py --cert tests/tls_fixtures/server-cert.pem \
+            --key tests/tls_fixtures/server-key.pem > doh.log 2>&1 &
+          for i in $(seq 1 50); do
+            grep -q READY dot.log && grep -q READY doh.log && break
+            sleep 0.2
+          done
+          DOT_PORT=$(awk '/READY/{print $3}' dot.log)
+          DOH_PORT=$(awk '/READY/{print $3}' doh.log)
+          echo "DoT port $DOT_PORT, DoH port $DOH_PORT"
+          ./build/examples/megohttp_example_dot_resolve --port "$DOT_PORT" example.com
+          ./build/examples/megohttp_example_doh_resolve --port "$DOH_PORT" dual.example
+          ./build/examples/megohttp_example_encrypted_dns_strict_bootstrap --port "$DOT_PORT"
+
+      - name: Run the cancellation example against the slow server
+        run: |
+          set -e
+          python3 examples/servers/slow_server.py 8084 500 > slow.log 2>&1 &
+          for i in $(seq 1 50); do
+            if python3 -c "import socket;socket.create_connection(('127.0.0.1',8084),1)" 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          set +e
+          ./build/examples/megohttp_example_callback_cancel http://127.0.0.1:8084/ 100
+          rc=$?
+          set -e
+          echo "callback_cancel exit code: $rc (2 = cancelled, as intended)"
+          test "$rc" -eq 2
+
+      - name: Run the HTTPS custom-CA example against the TLS fixture
+        run: |
+          set -e
+          python3 tests/https_test_server.py tests/tls_fixtures/server-cert.pem \
+            tests/tls_fixtures/server-key.pem > https.log 2>&1 &
+          for i in $(seq 1 50); do
+            grep -q READY https.log && break
+            sleep 0.2
+          done
+          PORT=$(awk '/READY/{print $3}' https.log)
+          echo "https fixture port $PORT"
+          ./build/examples/megohttp_example_https_custom_ca --port "$PORT"
+
+      - name: Run the multipart examples against the multipart server
+        run: |
+          set -e
+          python3 examples/servers/multipart_server.py 8085 > mp.log 2>&1 &
+          for i in $(seq 1 50); do
+            if python3 -c "import socket;socket.create_connection(('127.0.0.1',8085),1)" 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          ./build/examples/megohttp_example_multipart_upload http://127.0.0.1:8085/upload README.md
+          ./build/examples/megohttp_example_multipart_response http://127.0.0.1:8085/batch
+          ./build/examples/megohttp_example_multipart_continuous http://127.0.0.1:8085/stream
+
+      - name: Run the WebSocket compression and reconnect examples
+        run: |
+          set -e
+          python3 examples/servers/ws_server.py 8087 > ws_def.log 2>&1 &
+          python3 examples/servers/ws_server.py 8088 --require-token-prefix "Bearer demo-" \
+            --drop-after 1 > ws_auth.log 2>&1 &
+          python3 examples/servers/ws_server.py 8089 --vary-negotiation --drop-after 1 \
+            > ws_vary.log 2>&1 &
+          for i in $(seq 1 100); do
+            grep -q READY ws_def.log && grep -q READY ws_auth.log && grep -q READY ws_vary.log && break
+            sleep 0.2
+          done
+          ./build/examples/megohttp_example_ws_deflate_negotiation ws://127.0.0.1:8087/chat
+          ./build/examples/megohttp_example_ws_deflate_stream      ws://127.0.0.1:8087/chat
+          ./build/examples/megohttp_example_ws_reconnect_auth      ws://127.0.0.1:8088/chat
+          ./build/examples/megohttp_example_ws_reconnect_deflate   ws://127.0.0.1:8089/chat
+
+      - name: Run the proxy and cookie examples
+        run: |
+          set -e
+          python3 examples/servers/cookie_server.py 8090 > cookie.log 2>&1 &
+          python3 tests/proxy_test_server.py --mode forward > p_fwd.log 2>&1 &
+          python3 tests/proxy_test_server.py --mode forward \
+            --tls-cert tests/tls_fixtures/server-cert.pem \
+            --tls-key tests/tls_fixtures/server-key.pem > p_https_fwd.log 2>&1 &
+          python3 tests/proxy_test_server.py --mode connect \
+            --tls-cert tests/tls_fixtures/server-cert.pem \
+            --tls-key tests/tls_fixtures/server-key.pem > p_https_conn.log 2>&1 &
+          python3 tests/https_test_server.py \
+            tests/tls_fixtures/intermediate-server-fullchain.pem \
+            tests/tls_fixtures/intermediate-server-key.pem > t_int.log 2>&1 &
+          python3 examples/servers/ws_server.py 8091 \
+            --cert tests/tls_fixtures/server-cert.pem \
+            --key tests/tls_fixtures/server-key.pem > ws_wss.log 2>&1 &
+          for i in $(seq 1 150); do
+            grep -q READY p_fwd.log && grep -q READY p_https_fwd.log && \
+              grep -q READY p_https_conn.log && grep -q READY t_int.log && \
+              grep -q READY ws_wss.log && break
+            sleep 0.2
+          done
+          P_FWD=$(awk '/READY/{print $3}' p_fwd.log)
+          P_HTTPS_FWD=$(awk '/READY/{print $3}' p_https_fwd.log)
+          P_HTTPS_CONN=$(awk '/READY/{print $3}' p_https_conn.log)
+          T_INT=$(awk '/READY/{print $3}' t_int.log)
+          echo "forward=$P_FWD https-forward=$P_HTTPS_FWD https-connect=$P_HTTPS_CONN target=$T_INT"
+          ./build/examples/megohttp_example_proxy_cookie \
+            --proxy "127.0.0.1:$P_FWD" http://127.0.0.1:8090
+          ./build/examples/megohttp_example_https_proxy_to_http \
+            --proxy "localhost:$P_HTTPS_FWD" --proxy-ca tests/tls_fixtures/ca.pem \
+            http://127.0.0.1:8090/
+          ./build/examples/megohttp_example_https_proxy_to_https \
+            --proxy "localhost:$P_HTTPS_CONN" --proxy-ca tests/tls_fixtures/ca.pem \
+            --target-ca tests/tls_fixtures/intermediate-ca-chain.pem \
+            "https://localhost:$T_INT/"
+          ./build/examples/megohttp_example_wss_via_https_proxy \
+            --proxy "localhost:$P_HTTPS_CONN" --proxy-ca tests/tls_fixtures/ca.pem \
+            --target-ca tests/tls_fixtures/ca.pem wss://localhost:8091/chat
+
+  linux-cross:
+    name: Linux ${{ matrix.arch }} | asio + tls-none + std | features off | cross-compile only
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: armv7l
+            processor: armv7l
+            compiler: arm-linux-gnueabihf-g++
+            package: g++-arm-linux-gnueabihf
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout fmt 12.1.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 12.1.0
+          path: deps/fmt-12.1.0
+          fetch-depth: 1
+
+      - name: Checkout Asio 1.38.0 headers
+        uses: actions/checkout@v4
+        with:
+          repository: chriskohlhoff/asio
+          ref: asio-1-38-0
+          path: deps/asio-asio-1-38-0
+          fetch-depth: 1
+
+      - name: Install cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build ${{ matrix.package }}
+
+      - name: Configure and compile smoke target
+        run: |
+          cmake -S tests/cross_compile -B build-linux-${{ matrix.arch }} -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.processor }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMEGOHTTP_SOURCE_DIR="$GITHUB_WORKSPACE"
+          cmake --build build-linux-${{ matrix.arch }} --verbose
+          ls -l build-linux-${{ matrix.arch }}/libmegohttp_cross_smoke.a
