@@ -794,9 +794,9 @@ jobs:
           ls deps/brotli-1.1.0/build_msvc/Release/brotlidec.lib
           ls deps/mbedtls-3.6.7/build_msvc/library/Release/mbedtls.lib
 
-      - name: Install Python TLS/crypto helper
+      - name: Install Python TLS/crypto/websocket test helpers
         shell: bash
-        run: python -m pip install --quiet cryptography
+        run: python -m pip install --quiet cryptography websockets
 
       - name: Generate TLS fixtures
         shell: bash

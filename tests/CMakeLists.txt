@@ -128,7 +128,10 @@ if(MGHTTP_ENABLE_WEBSOCKET)
 endif()
 
 # Interop against Python websockets: the only test that can catch a shared
-# misreading of RFC 7692. SKIPs (not fails) when Python is unavailable.
+# misreading of RFC 7692. SKIPs (not fails) when Python or the `websockets`
+# package is unavailable; tests/CMakeLists.txt maps Catch2's all-skipped exit
+# code (4) to CTest's SKIP_RETURN_CODE so ctest reports "Skipped". CI installs
+# the package, so the suite actually runs there.
 #
 # WIN32-only: the fixture hands the port back through a temp FILE (a pipe
 # deadlocks because the child inherits the write end) and kills the server with
@@ -182,6 +185,15 @@ foreach(test_src IN LISTS MGHTTP_TEST_SOURCES)
         endif()
     endif()
     add_test(NAME ${test_name} COMMAND ${test_name})
+    # A suite whose every case can SKIP on a missing optional fixture would
+    # otherwise fail the whole ctest run: Catch2 exits with code 4 when all
+    # tests were skipped. Map that code to CTest's "Skipped" so a machine
+    # without the Python `websockets` package reports the truth instead of a
+    # false failure; CI installs the package so these suites run for real.
+    if(test_name STREQUAL "test_websocket_interop"
+       OR test_name STREQUAL "test_websocket_proxy")
+        set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 4)
+    endif()
 endforeach()
 
 # Multi-TU link test: proves every non-template definition in the headers is
