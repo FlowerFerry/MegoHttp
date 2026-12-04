@@ -319,6 +319,26 @@ TEST_CASE("tls negotiates ALPN http/1.1", "[tls]") {
     CHECK(out.alpn == "http/1.1");
 }
 
+TEST_CASE("http tls default offers only http/1.1, never h2", "[tls][alpn]") {
+    // The server prefers h2: if the client's default config offered h2 at
+    // all, the server would select it. Selecting http/1.1 therefore proves
+    // the offer list held only http/1.1 (task book 9.1).
+    PythonTlsServer srv;
+    REQUIRE(srv.start("server-cert.pem", "server-key.pem",
+                      "--alpn h2,http/1.1"));
+
+    TlsConfig cfg = http_tls_config();
+    cfg.hostname = string("localhost");
+    const std::string ca = fixture_path("ca.pem");
+    cfg.ca_file = string(ca.data(), ca.size());
+
+    HandshakeOutcome out;
+    handshake(cfg, srv.port(), &out);
+
+    REQUIRE(out.ok.load());
+    CHECK(out.alpn == "http/1.1");
+}
+
 TEST_CASE("tls sends SNI so a name-based server can select a certificate", "[tls]") {
     // The server aborts the handshake unless the client offers exactly this
     // server_name. Against a single-certificate server a client that omitted

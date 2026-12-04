@@ -66,6 +66,12 @@ def main():
                     help="TTL in the answer record (0 = do not cache)")
     ap.add_argument("--count-file", default=None,
                     help="Write the number of queries received to this file")
+    ap.add_argument("--alpn", default="http/1.1",
+                    help="ALPN protocols to offer, comma separated "
+                         "(empty = advertise none)")
+    ap.add_argument("--alpn-log", default=None,
+                    help="Append the ALPN protocol selected for each "
+                         "connection to this file (empty line = none)")
     parent_watchdog.add_argument(ap)
     args = ap.parse_args()
 
@@ -98,7 +104,11 @@ def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(args.cert, args.key)
-    # DoT uses its own ALPN; no HTTP/1.1 here.
+    # DoT is not HTTP. The server offers http/1.1 here only so a client that
+    # wrongly reuses the HTTP ALPN would negotiate it and show up in the log;
+    # a correct DoT client offers no ALPN, so nothing is selected.
+    if args.alpn:
+        ctx.set_alpn_protocols([p for p in args.alpn.split(",") if p])
 
     def handle(conn):
         try:
@@ -136,6 +146,9 @@ def main():
         except Exception:
             conn.close()
             continue
+        if args.alpn_log:
+            with open(args.alpn_log, "a") as f:
+                f.write((tls.selected_alpn_protocol() or "") + "\n")
         threading.Thread(target=handle, args=(tls,), daemon=True).start()
 
 if __name__ == "__main__":

@@ -35,7 +35,9 @@ standalone Asio; TLS is built with OpenSSL, mbedTLS, or disabled entirely.
   `multipart_part_content_range()` parses a part's `Content-Range`.
 - TLS: composable `TlsStream` (wraps any `AsyncByteStream`, which is what makes
   two-layer TLS for an HTTPS proxy possible); `TlsConfig::cert_file/key_file`
-  provide mTLS client certificates.
+  provide mTLS client certificates. HTTP-facing TLS (HTTPS, HTTPS proxy, DoH,
+  WSS) advertises ALPN `http/1.1` only — never h2/h3 — while DoT keeps its own
+  protocol configuration and sends no HTTP ALPN.
 - Encrypted DNS: DoT (RFC 7858) and DoH (RFC 8484) with positive/negative TTL
   caching; both can go through an HTTP, HTTPS or SOCKS5 proxy, where
   `proxy_bootstrap_ip` / `use_system_bootstrap` resolve the proxy name and the

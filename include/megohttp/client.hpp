@@ -161,7 +161,12 @@ namespace megohttp {
         // separate concern that arrives with the proxy layer (task book 9.3
         // forbids one object silently driving both identities).
         // Left at its defaults, the backend's platform trust store is used.
-        TlsConfig tls;
+        //
+        // ALPN starts as http/1.1 (http_tls_config): this library speaks only
+        // HTTP/1.1, so offering h2/h3 would promise something it cannot do
+        // (task book 9.1). WSS and the internal DoH client reuse this field.
+        // Assign alpn_protocols to override, or clear() it to send no ALPN.
+        TlsConfig tls = http_tls_config();
 
         // Rejects any duration that cannot be represented as a timer deadline.
         // Called by the Client constructor so a bad option fails immediately

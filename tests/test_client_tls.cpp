@@ -27,6 +27,7 @@ TEST_CASE("client refuses https when built without a TLS backend", "[tls][client
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
@@ -67,6 +68,13 @@ std::string fixture_path(const char* name) {
     p += "/";
     p += name;
     return p;
+}
+
+// Reads the first line of `path`. False when the file does not exist yet.
+bool read_first_line(const std::string& path, std::string* line) {
+    std::ifstream f(path);
+    if (!f) return false;
+    return static_cast<bool>(std::getline(f, *line));
 }
 
 // Runs the local HTTPS server and reports the port it bound to.
@@ -276,6 +284,66 @@ TEST_CASE("handshake timeout aborts a stalled server", "[tls][client][timeout]")
     CHECK(r.error().phase() == ErrorPhase::TargetTls);
     // Fired well before the 30 s stall would have ended.
     CHECK(elapsed < std::chrono::milliseconds(5000));
+}
+
+TEST_CASE("https requests advertise ALPN http/1.1 by default", "[tls][client][alpn]") {
+    // Task book 9.1: the HTTP handshake scenarios must declare http/1.1 and
+    // must never negotiate h2/h3. The server prefers h2, so an h2 offer would
+    // win; selecting http/1.1 proves the default list held only http/1.1.
+    const std::string log = std::string(MEGOHTTP_TESTS_DIR) + "/_alpn_client_" +
+                            std::to_string(MGHTTP_TEST_GETPID()) + ".txt";
+    std::remove(log.c_str());
+
+    HttpsServer srv;
+    const std::string extra = "--alpn h2,http/1.1 --alpn-log \"" + log + "\"";
+    REQUIRE(srv.start("server-cert.pem", "server-key.pem", extra.c_str()));
+
+    ClientOptions opt = https_options(srv.port());
+    // This test never assigns alpn_protocols: the library default must already
+    // carry exactly http/1.1. CHECK (not REQUIRE) so a missing default still
+    // reaches the end-to-end assertion below.
+    CHECK(opt.tls.alpn_protocols.size() == 1);
+    if (!opt.tls.alpn_protocols.empty()) {
+        CHECK(opt.tls.alpn_protocols[0] == string("http/1.1"));
+    }
+
+    Client c(opt);
+    Request req(Method::Get, to_s(url_for(srv.port())));
+    auto r = c.request_sync(req);
+    REQUIRE(r);
+    CHECK(r.value().head().status_code == 200);
+
+    std::string line;
+    REQUIRE(wait_until([&] { return read_first_line(log, &line); }));
+    CHECK(line == "http/1.1");
+    std::remove(log.c_str());
+}
+
+TEST_CASE("clearing alpn_protocols suppresses ALPN on the wire", "[tls][client][alpn]") {
+    // The default is a starting value, not a policy: an explicit clear() must
+    // reach the wire unchanged (nothing refills it at connect time).
+    const std::string log = std::string(MEGOHTTP_TESTS_DIR) + "/_alpn_clear_" +
+                            std::to_string(MGHTTP_TEST_GETPID()) + ".txt";
+    std::remove(log.c_str());
+
+    HttpsServer srv;
+    const std::string extra = "--alpn h2,http/1.1 --alpn-log \"" + log + "\"";
+    REQUIRE(srv.start("server-cert.pem", "server-key.pem", extra.c_str()));
+
+    ClientOptions opt = https_options(srv.port());
+    opt.tls.alpn_protocols.clear();
+    CHECK(opt.tls.alpn_protocols.empty());
+
+    Client c(opt);
+    Request req(Method::Get, to_s(url_for(srv.port())));
+    auto r = c.request_sync(req);
+    REQUIRE(r);
+    CHECK(r.value().head().status_code == 200);
+
+    std::string line = "<missing>";
+    REQUIRE(wait_until([&] { return read_first_line(log, &line); }));
+    CHECK(line.empty());
+    std::remove(log.c_str());
 }
 
 #endif // MGHTTP_TLS_NONE

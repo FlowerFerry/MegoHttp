@@ -75,7 +75,11 @@ namespace megohttp {
         // TLS settings for the PROXY layer only. The target layer keeps using
         // ClientOptions::tls: task book 9.3 forbids one object driving both
         // identities, because then a proxy CA would also validate the target.
-        TlsConfig tls;
+        //
+        // An HTTPS proxy handshake is HTTP-shaped, so ALPN starts as http/1.1
+        // (http_tls_config) and never offers h2/h3 (task book 9.1). Assign
+        // alpn_protocols to override, or clear() it to send no ALPN.
+        TlsConfig tls = http_tls_config();
 
         // Reading the environment is opt-in. A library that silently starts
         // routing through whatever the caller's shell happens to export would

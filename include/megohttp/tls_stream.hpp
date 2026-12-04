@@ -57,8 +57,28 @@ struct TlsConfig {
 
     // ALPN. Only http/1.1 exists in this library, so that is the only value we
     // may advertise: offering h2 would promise a protocol we cannot speak.
+    //
+    // This field is neutral on purpose: empty means "offer nothing". The HTTP
+    // handshake scenarios (HTTPS, HTTPS proxy, DoH, WSS) start from
+    // http_tls_config() below, which fills http/1.1; DoT does not, because DoT
+    // is not HTTP (task book 9.1). A caller may assign its own list to override
+    // the default, or clear() it to suppress ALPN entirely.
     std::vector<string> alpn_protocols;
 };
+
+// Default TLS settings for the HTTP handshake scenarios (HTTPS, HTTPS proxy,
+// DoH and WSS): advertise exactly http/1.1 and never h2/h3, which this library
+// cannot speak (task book 9.1).
+//
+// DoT must NOT use this helper: its TlsConfig starts with no ALPN at all,
+// because mechanically reusing the HTTP protocol name would be wrong (9.1).
+// The default is a starting value, not a policy: the caller can assign
+// alpn_protocols or clear it before use.
+inline TlsConfig http_tls_config() {
+    TlsConfig c;
+    c.alpn_protocols.push_back(string("http/1.1"));
+    return c;
+}
 
 // ---------------------------------------------------------------------------
 // TlsStream

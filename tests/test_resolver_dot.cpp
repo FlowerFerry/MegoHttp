@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
@@ -191,6 +192,49 @@ TEST_CASE("DoT resolves a name over a real TLS connection", "[dot][s5a]") {
     CHECK(got.value()[0].text == string("192.0.2.1"));
     CHECK(got.value()[0].port == 443);
     CHECK(got.value()[0].bytes.size() == 4);
+}
+
+TEST_CASE("DoT does not advertise the HTTP ALPN", "[dot][s5a][alpn]") {
+    // Task book 9.1: DoT has its own protocol configuration and must not
+    // mechanically reuse HTTP's http/1.1. The fixture offers http/1.1, so an
+    // empty selection means the client offered no ALPN at all.
+    const std::string log = std::string(MEGOHTTP_TESTS_DIR) + "/_alpn_dot_" +
+#if defined(_WIN32)
+                            std::to_string(GetCurrentProcessId()) +
+#else
+                            std::to_string(static_cast<long>(::getpid())) +
+#endif
+                            ".txt";
+    std::remove(log.c_str());
+
+    DotTestServer srv;
+    const std::string extra = "--alpn http/1.1 --alpn-log \"" + log + "\"";
+    REQUIRE(srv.start(extra.c_str()));
+
+    auto ex = detail::make_default_executor();
+    REQUIRE(ex);
+
+    DotOptions opts = dot_options_for(srv.port());
+    // The DoT TLS config starts neutral: no ALPN to inherit from HTTP.
+    CHECK(opts.tls.alpn_protocols.empty());
+
+    auto resolver = std::make_shared<DotResolver>(ex, opts);
+    std::atomic<bool> done{false};
+    Result<AddressList> got = Error{ErrorCode::Unknown};
+    resolver->resolve(string("example.com"), 443, [&](Result<AddressList> r) {
+        got = std::move(r);
+        done.store(true);
+    });
+    REQUIRE(wait_until([&] { return done.load(); }));
+    REQUIRE(got);
+
+    std::string line = "<missing>";
+    REQUIRE(wait_until([&] {
+        std::ifstream f(log);
+        return static_cast<bool>(std::getline(f, line));
+    }));
+    CHECK(line.empty());
+    std::remove(log.c_str());
 }
 
 TEST_CASE("DoT reports NXDOMAIN distinctly from a transport failure", "[dot][s5a]") {
