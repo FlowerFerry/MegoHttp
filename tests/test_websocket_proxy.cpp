@@ -162,6 +162,34 @@ namespace {
 
 } // namespace
 
+TEST_CASE("wss refuses an ALPN list that names h2", "[websocket][alpn]") {
+    // Task book 9.1: a wss:// handshake may advertise http/1.1 only. The
+    // override is refused before any connection is attempted, so this needs no
+    // server; it proves the WebSocket entry honours ClientOptions::validate().
+    struct State {
+        std::atomic<bool> ended{false};
+        std::atomic<int> code{0};
+    };
+    auto state = std::make_shared<State>();
+
+    ClientOptions opt;
+    opt.tls.alpn_protocols = std::vector<string>{string("h2")};
+    Client cli(opt);
+
+    WebSocketOptions wopt;
+    WebSocketReconnectPolicy policy;
+    auto ws = cli.open_websocket(string("wss://127.0.0.1:1/"), wopt, policy);
+    ws->on_session_end([state](const Error* e) {
+        state->code.store(e ? static_cast<int>(e->code()) : 0,
+                          std::memory_order_relaxed);
+        state->ended.store(true, std::memory_order_release);
+    });
+
+    REQUIRE(wait_until([&] { return state->ended.load(std::memory_order_acquire); },
+                       3000));
+    CHECK(state->code.load() == static_cast<int>(ErrorCode::InvalidArgument));
+}
+
 #if MGHTTP_TLS_NONE
 
 TEST_CASE("wss is refused when built without a TLS backend",
@@ -233,6 +261,17 @@ TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
     }
     _putenv_s("MEGOHTTP_PROXY_RECORDING", recfile);
 
+    // The WSS endpoint prefers h2; selecting http/1.1 proves the client's
+    // target-layer offer held only http/1.1 (task book 9.1).
+    char alpnfile[MAX_PATH]{};
+    {
+        char td[MAX_PATH]{};
+        GetTempPathA(MAX_PATH, td);
+        char tf[MAX_PATH]{};
+        GetTempFileNameA(td, "al", 0, tf);
+        strncpy(alpnfile, tf, sizeof alpnfile);
+    }
+
     PyProcess proxy;
     if (!proxy.start("proxy_test_server.py", "--mode forward")) {
         SKIP("proxy_test_server.py unavailable");
@@ -245,7 +284,8 @@ TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
     // The target must actually speak TLS: a wss:// session over a plaintext
     // endpoint fails in the handshake, which looks like a tunnel bug.
     const std::string tls_args =
-        std::string("--tls --certdir \"") + MEGOHTTP_TLS_FIXTURE_DIR + "\"";
+        std::string("--tls --certdir \"") + MEGOHTTP_TLS_FIXTURE_DIR + "\"" +
+        " --alpn h2,http/1.1 --alpn-log \"" + alpnfile + "\"";
     if (!wss.start("ws_deflate_server.py", tls_args) || !wss.await_ready()) {
         SKIP("ws_deflate_server.py (tls) unavailable");
     }
@@ -334,6 +374,16 @@ TEST_CASE("wss through an HTTP proxy CONNECT tunnel negotiates deflate",
     REQUIRE(wait_until([&] { return got.load(); }));
     REQUIRE(echoed.size() == 1);
     CHECK(echoed[0] == payload);
+
+    // The WSS target's TLS handshake advertised http/1.1, not h2.
+    std::string alpn_line;
+    {
+        std::ifstream f(alpnfile);
+        REQUIRE(f);
+        std::getline(f, alpn_line);
+    }
+    CHECK(alpn_line == "http/1.1");
+    DeleteFileA(alpnfile);
 
     ws->close(1000, "done");
     cli.shutdown();

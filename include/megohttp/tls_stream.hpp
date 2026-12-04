@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,29 +56,49 @@ struct TlsConfig {
 
     TlsVersion min_version{TlsVersion::Default};
 
-    // ALPN. Only http/1.1 exists in this library, so that is the only value we
-    // may advertise: offering h2 would promise a protocol we cannot speak.
+    // ALPN. Only http/1.1 exists in this library, so that is the only value an
+    // HTTP handshake may advertise: offering h2 would promise a protocol we
+    // cannot speak.
     //
-    // This field is neutral on purpose: empty means "offer nothing". The HTTP
-    // handshake scenarios (HTTPS, HTTPS proxy, DoH, WSS) start from
-    // http_tls_config() below, which fills http/1.1; DoT does not, because DoT
-    // is not HTTP (task book 9.1). A caller may assign its own list to override
-    // the default, or clear() it to suppress ALPN entirely.
-    std::vector<string> alpn_protocols;
+    // Three states, deliberately:
+    //   nullopt          -> the scenario default (HTTP: http/1.1; DoT: none)
+    //   engaged, empty   -> the caller cleared ALPN: send none
+    //   engaged, list    -> exactly this list; HTTP paths accept http/1.1 only
+    //
+    // The tri-state is what lets "the HTTP default" and "the caller cleared it"
+    // stay distinguishable. DoT never applies the HTTP default.
+    std::optional<std::vector<string>> alpn_protocols;
 };
 
-// Default TLS settings for the HTTP handshake scenarios (HTTPS, HTTPS proxy,
-// DoH and WSS): advertise exactly http/1.1 and never h2/h3, which this library
-// cannot speak (task book 9.1).
-//
-// DoT must NOT use this helper: its TlsConfig starts with no ALPN at all,
-// because mechanically reusing the HTTP protocol name would be wrong (9.1).
-// The default is a starting value, not a policy: the caller can assign
-// alpn_protocols or clear it before use.
+// Convenience: a config that explicitly advertises http/1.1 (the same list the
+// HTTP scenario default resolves to, but engaged, so it also works where no
+// scenario default is applied).
 inline TlsConfig http_tls_config() {
     TlsConfig c;
-    c.alpn_protocols.push_back(string("http/1.1"));
+    c.alpn_protocols = std::vector<string>{string("http/1.1")};
     return c;
+}
+
+// True when an ALPN list is acceptable for an HTTP handshake: unset (the
+// scenario default applies) or made of http/1.1 entries only. A list naming
+// h2/h3 -- or anything else -- is a configuration error, not a value to send:
+// the peer could select a protocol this library cannot speak while the bytes
+// remain HTTP/1.1, which is exactly what task book 9.1 forbids.
+inline bool is_http_alpn_supported(const std::optional<std::vector<string>>& protocols) {
+    if (!protocols) return true;
+    for (const auto& protocol : *protocols) {
+        if (protocol != string("http/1.1")) return false;
+    }
+    return true;
+}
+
+// The list an HTTP handshake must actually send: the caller's engaged list
+// (possibly empty, meaning "no ALPN"), or http/1.1 when the caller left it
+// unset. Call only after is_http_alpn_supported() returned true.
+inline std::vector<string> effective_http_alpn(
+    const std::optional<std::vector<string>>& protocols) {
+    if (!protocols) return std::vector<string>{string("http/1.1")};
+    return *protocols;
 }
 
 // ---------------------------------------------------------------------------

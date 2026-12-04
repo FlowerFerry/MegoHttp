@@ -388,6 +388,16 @@ namespace megohttp {
             if (proxy_detail::uses_proxy_tls(proxy.proxy.type)) {
                 phase(ErrorPhase::ProxyTls);
                 TlsConfig cfg = proxy.tls;
+                // The proxy handshake is HTTP CONNECT, so the same http/1.1-only
+                // rule applies (task book 9.1). ClientOptions::validate()
+                // rejects this for Client-driven tunnels; this guard also covers
+                // direct users of proxy_tunnel (DoT with an HTTPS proxy).
+                if (!is_http_alpn_supported(cfg.alpn_protocols)) {
+                    done(Error{ErrorCode::InvalidArgument, ErrorPhase::None,
+                               string("proxy ALPN may only advertise http/1.1")});
+                    return;
+                }
+                cfg.alpn_protocols = effective_http_alpn(cfg.alpn_protocols);
                 if (cfg.hostname.empty()) cfg.hostname = proxy.proxy.host;
                 auto tls = make_tls_stream(std::move(stream), cfg);
                 if (!tls) {

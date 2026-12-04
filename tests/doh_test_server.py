@@ -178,21 +178,32 @@ def b64url_decode(text):
 
 
 class DohHandler:
-    def __init__(self, sock, certfile, keyfile, behaviour, ttl=60, on_answered=None):
+    def __init__(self, sock, certfile, keyfile, behaviour, ttl=60, on_answered=None,
+                 alpn=None, alpn_log=None):
         self.sock = sock
         self.certfile = certfile
         self.keyfile = keyfile
         self.behaviour = behaviour
         self.ttl = ttl
         self.on_answered = on_answered
+        self.alpn = alpn
+        self.alpn_log = alpn_log
 
     def serve(self):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self.certfile, self.keyfile)
+        if self.alpn:
+            context.set_alpn_protocols([p for p in self.alpn.split(",") if p])
         try:
             tls = context.wrap_socket(self.sock, server_side=True)
         except ssl.SSLError:
             return
+        if self.alpn_log:
+            try:
+                with open(self.alpn_log, "a") as f:
+                    f.write((tls.selected_alpn_protocol() or "") + "\n")
+            except OSError:
+                pass
         try:
             self.handle(tls)
         except Exception:
@@ -360,6 +371,12 @@ def main():
                         help="TTL in the answer record (0 = do not cache)")
     parser.add_argument("--count-file", default=None,
                         help="Write the number of DNS answers served to this file")
+    parser.add_argument("--alpn", default="http/1.1",
+                        help="ALPN protocols to offer, comma separated "
+                             "(empty = advertise none)")
+    parser.add_argument("--alpn-log", default=None,
+                        help="Append the ALPN protocol selected for each "
+                             "connection to this file (empty line = none)")
     args = parser.parse_args()
 
     if args.parent_pid:
@@ -397,7 +414,8 @@ def main():
         except OSError:
             break
         handler = DohHandler(conn, args.cert, args.key, args.behaviour,
-                             args.ttl, bump_and_write)
+                             args.ttl, bump_and_write,
+                             alpn=args.alpn, alpn_log=args.alpn_log)
         threading.Thread(target=handler.serve, daemon=True).start()
 
 

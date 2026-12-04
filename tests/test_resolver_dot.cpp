@@ -216,7 +216,7 @@ TEST_CASE("DoT does not advertise the HTTP ALPN", "[dot][s5a][alpn]") {
 
     DotOptions opts = dot_options_for(srv.port());
     // The DoT TLS config starts neutral: no ALPN to inherit from HTTP.
-    CHECK(opts.tls.alpn_protocols.empty());
+    CHECK(!opts.tls.alpn_protocols.has_value());
 
     auto resolver = std::make_shared<DotResolver>(ex, opts);
     std::atomic<bool> done{false};

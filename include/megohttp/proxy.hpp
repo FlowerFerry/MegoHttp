@@ -76,10 +76,11 @@ namespace megohttp {
         // ClientOptions::tls: task book 9.3 forbids one object driving both
         // identities, because then a proxy CA would also validate the target.
         //
-        // An HTTPS proxy handshake is HTTP-shaped, so ALPN starts as http/1.1
-        // (http_tls_config) and never offers h2/h3 (task book 9.1). Assign
-        // alpn_protocols to override, or clear() it to send no ALPN.
-        TlsConfig tls = http_tls_config();
+        // An HTTPS proxy handshake is HTTP-shaped, so the HTTP scenario default
+        // (http/1.1, never h2/h3) is resolved for it at connect time; DoT's own
+        // TLS config is separate. Assign alpn_protocols to override (http/1.1
+        // only) or to an engaged empty vector to send no ALPN.
+        TlsConfig tls;
 
         // Reading the environment is opt-in. A library that silently starts
         // routing through whatever the caller's shell happens to export would

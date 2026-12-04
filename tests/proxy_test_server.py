@@ -441,6 +441,12 @@ def main():
                     help="Exit when this process disappears")
     ap.add_argument("--tls-cert")
     ap.add_argument("--tls-key")
+    ap.add_argument("--alpn", default="http/1.1",
+                    help="ALPN protocols to offer on the proxy TLS layer, "
+                         "comma separated (empty = advertise none)")
+    ap.add_argument("--alpn-log", default=None,
+                    help="append the ALPN protocol selected for each TLS "
+                         "connection to this file (empty line = none)")
     ap.add_argument("--require-auth", action="store_true")
     # NAME=IP pairs; lets a test use a synthetic target name while the fixture
     # origin stays on loopback.
@@ -468,6 +474,8 @@ def main():
     if args.tls_cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(args.tls_cert, args.tls_key)
+        if args.alpn:
+            ctx.set_alpn_protocols([p for p in args.alpn.split(",") if p])
 
     lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -513,6 +521,12 @@ def main():
                     # bounded connection stage has to escape from.
                     time.sleep(args.tls_handshake_delay)
                 client = ctx.wrap_socket(client, server_side=True)
+                if args.alpn_log:
+                    try:
+                        with open(args.alpn_log, "a") as f:
+                            f.write((client.selected_alpn_protocol() or "") + "\n")
+                    except OSError:
+                        pass
 
             # One connection, one role. An SSLSocket rejects recv() with flags,
             # so peeking is unavailable; instead the role is decided from the

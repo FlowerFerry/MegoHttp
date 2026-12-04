@@ -87,7 +87,7 @@ TlsConfig make_config(const char* hostname, const char* ca) {
         const std::string full = fixture_path(ca);
         c.ca_file = string(full.data(), full.size());
     }
-    c.alpn_protocols.push_back(string("http/1.1"));
+    c.alpn_protocols = std::vector<string>{string("http/1.1")};
     return c;
 }
 

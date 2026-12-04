@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
@@ -53,10 +54,24 @@ bool wait_until(const std::function<bool()>& pred, int timeout_ms = 10000) {
     return true;
 }
 
+bool read_first_line(const std::string& path, std::string* line) {
+    std::ifstream f(path);
+    if (!f) return false;
+    return static_cast<bool>(std::getline(f, *line));
+}
+
+unsigned long current_pid() {
+#if defined(_WIN32)
+    return static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
 // Spawns tests/doh_test_server.py and reads its READY banner.
 class DohTestServer {
 public:
-    bool start(const char* behaviour = nullptr) {
+    bool start(const char* behaviour = nullptr, const char* extra = nullptr) {
         std::string cmd = "python \"";
         cmd += MEGOHTTP_TESTS_DIR;
         cmd += "/doh_test_server.py\" --cert \"" + fixture("server-cert.pem") +
@@ -67,6 +82,7 @@ public:
         cmd += " --parent-pid " + std::to_string(GetCurrentProcessId());
 #endif
         if (behaviour) { cmd += " --behaviour "; cmd += behaviour; }
+        if (extra) { cmd += " "; cmd += extra; }
         return spawn(cmd);
     }
 
@@ -163,8 +179,15 @@ DohOptions doh_options_for(uint16_t port, DohMethod method = DohMethod::Post) {
 // -----------------------------------------------------------------------
 
 TEST_CASE("DoH POST resolves a name over HTTPS", "[doh][s5a]") {
+    // The endpoint prefers h2; selecting http/1.1 proves the DoH HTTP client
+    // advertised only http/1.1 (task book 9.1).
+    const std::string alpn_log = std::string(MEGOHTTP_TESTS_DIR) + "/_alpn_doh_" +
+                                 std::to_string(current_pid()) + ".txt";
+    std::remove(alpn_log.c_str());
+    const std::string extra = "--alpn h2,http/1.1 --alpn-log \"" + alpn_log + "\"";
+
     DohTestServer srv;
-    REQUIRE(srv.start());
+    REQUIRE(srv.start(nullptr, extra.c_str()));
 
     auto ex = detail::make_default_executor();
     REQUIRE(ex);
@@ -188,6 +211,36 @@ TEST_CASE("DoH POST resolves a name over HTTPS", "[doh][s5a]") {
     REQUIRE(got.value().size() == 2);
     CHECK(got.value()[0].port == 443);
     CHECK(got.value()[0].text == string("192.0.2.1"));
+
+    std::string alpn_line;
+    REQUIRE(read_first_line(alpn_log, &alpn_line));
+    CHECK(alpn_line == "http/1.1");
+    std::remove(alpn_log.c_str());
+}
+
+TEST_CASE("DoH refuses an ALPN list that names h2", "[doh][alpn]") {
+    // The DoH request is an HTTP handshake, so the same http/1.1-only rule
+    // applies; the override is refused instead of being sent (task book 9.1).
+    DohTestServer srv;
+    REQUIRE(srv.start());
+
+    auto ex = detail::make_default_executor();
+    REQUIRE(ex);
+
+    DohOptions o = doh_options_for(srv.port());
+    REQUIRE(o.tls.has_value());
+    o.tls->alpn_protocols = std::vector<string>{string("h2")};
+
+    auto resolver = std::make_shared<DohResolver>(ex, o);
+    std::atomic<bool> done{false};
+    Error got{ErrorCode::Unknown};
+    resolver->resolve(string("dual.example"), 443, [&](Result<AddressList> r) {
+        if (!r) got = r.error();
+        done.store(true);
+    });
+
+    REQUIRE(wait_until([&] { return done.load(); }));
+    CHECK(got.code() == ErrorCode::InvalidArgument);
 }
 
 TEST_CASE("DoH GET carries the query in the dns parameter", "[doh][s5a]") {

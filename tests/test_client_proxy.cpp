@@ -715,6 +715,20 @@ std::string fixture(const char* name) {
     return std::string(MEGOHTTP_TLS_FIXTURE_DIR) + "/" + name;
 }
 
+bool read_first_line(const std::string& path, std::string* line) {
+    std::ifstream f(path);
+    if (!f) return false;
+    return static_cast<bool>(std::getline(f, *line));
+}
+
+unsigned long current_pid() {
+#if defined(_WIN32)
+    return static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
 // Spawns tests/https_test_server.py: a real TLS origin answering a fixed 200.
 // OriginServer above speaks cleartext, so a CONNECT-tunnel test needs this one.
 class HttpsOriginServer {
@@ -1002,9 +1016,17 @@ TEST_CASE("layered TLS: HTTPS proxy and HTTPS target use independent trust",
     HttpsOriginServer origin;
     REQUIRE(origin.start("server-cert.pem", "server-key.pem"));
 
+    // The proxy prefers h2: selecting http/1.1 proves the client's proxy-layer
+    // offer held only http/1.1 (task book 9.1).
+    const std::string alpn_log = std::string(MEGOHTTP_TESTS_DIR) +
+                                 "/_alpn_proxy_" + std::to_string(current_pid()) +
+                                 ".txt";
+    std::remove(alpn_log.c_str());
+
     ProxyServer proxy;
     REQUIRE(proxy.start("connect", std::string("--tls-cert \"") + fixture("server-cert.pem") +
-                                       "\" --tls-key \"" + fixture("server-key.pem") + "\""));
+                                       "\" --tls-key \"" + fixture("server-key.pem") +
+                                       "\" --alpn h2,http/1.1 --alpn-log \"" + alpn_log + "\""));
 
     ClientOptions o;
     // PROXY layer: Https means TLS to the proxy itself.
@@ -1028,6 +1050,29 @@ TEST_CASE("layered TLS: HTTPS proxy and HTTPS target use independent trust",
     // The proxy saw a CONNECT on its own TLS listener.
     CHECK(recording_contains(proxy, "\"kind\": \"connect\""));
     CHECK(recording_contains(proxy, "\"tls\": true"));
+
+    // The proxy layer's own handshake advertised http/1.1, not h2.
+    std::string alpn_line;
+    REQUIRE(read_first_line(alpn_log, &alpn_line));
+    CHECK(alpn_line == "http/1.1");
+    std::remove(alpn_log.c_str());
+}
+
+TEST_CASE("HTTPS proxy refuses an ALPN list that names h2",
+          "[proxy][client][https_proxy][alpn]") {
+    // Task book 9.1: the proxy handshake is HTTP CONNECT, so its ALPN list must
+    // also be http/1.1 only. The override is refused before dialling, so no
+    // proxy needs to be running.
+    ClientOptions o;
+    o.proxy.proxy.type = ProxyType::Https;
+    o.proxy.proxy.host = string("127.0.0.1");
+    o.proxy.proxy.port = 1;
+    o.proxy.tls.alpn_protocols = std::vector<string>{string("h2")};
+
+    Client c(o);
+    auto r = c.request_sync(Request(Method::Get, to_owning(std::string("https://example.test/"))));
+    REQUIRE(!r);
+    CHECK(r.error().code() == ErrorCode::InvalidArgument);
 }
 
 // ---------------------------------------------------------------------------

@@ -238,7 +238,7 @@ TEST_CASE("client validates a certificate signed by an intermediate CA",
     // backend must use the intermediate the server sent.
     const std::string ca = fixture_path("ca.pem");
     tls.ca_file = string(ca.data(), ca.size());
-    tls.alpn_protocols.push_back(string("http/1.1"));
+    tls.alpn_protocols = std::vector<string>{string("http/1.1")};
 
     ClientOptions opt;
     opt.tls = std::move(tls);
@@ -299,13 +299,10 @@ TEST_CASE("https requests advertise ALPN http/1.1 by default", "[tls][client][al
     REQUIRE(srv.start("server-cert.pem", "server-key.pem", extra.c_str()));
 
     ClientOptions opt = https_options(srv.port());
-    // This test never assigns alpn_protocols: the library default must already
-    // carry exactly http/1.1. CHECK (not REQUIRE) so a missing default still
-    // reaches the end-to-end assertion below.
-    CHECK(opt.tls.alpn_protocols.size() == 1);
-    if (!opt.tls.alpn_protocols.empty()) {
-        CHECK(opt.tls.alpn_protocols[0] == string("http/1.1"));
-    }
+    // This test never assigns alpn_protocols: the HTTP scenario default must
+    // reach the wire as http/1.1. The option stays unset (nullopt); the
+    // end-to-end assertion below is what proves the default was applied.
+    CHECK(!opt.tls.alpn_protocols.has_value());
 
     Client c(opt);
     Request req(Method::Get, to_s(url_for(srv.port())));
@@ -331,8 +328,11 @@ TEST_CASE("clearing alpn_protocols suppresses ALPN on the wire", "[tls][client][
     REQUIRE(srv.start("server-cert.pem", "server-key.pem", extra.c_str()));
 
     ClientOptions opt = https_options(srv.port());
-    opt.tls.alpn_protocols.clear();
-    CHECK(opt.tls.alpn_protocols.empty());
+    // An engaged empty list is the explicit "send no ALPN" state; nullopt would
+    // mean "use the HTTP default" and must not be conflated with it.
+    opt.tls.alpn_protocols = std::vector<string>{};
+    CHECK(opt.tls.alpn_protocols.has_value());
+    CHECK(opt.tls.alpn_protocols->empty());
 
     Client c(opt);
     Request req(Method::Get, to_s(url_for(srv.port())));
@@ -344,6 +344,20 @@ TEST_CASE("clearing alpn_protocols suppresses ALPN on the wire", "[tls][client][
     REQUIRE(wait_until([&] { return read_first_line(log, &line); }));
     CHECK(line.empty());
     std::remove(log.c_str());
+}
+
+TEST_CASE("https refuses an ALPN list that names h2", "[tls][client][alpn]") {
+    // Task book 9.1: only http/1.1 may be advertised. An override naming h2 is
+    // refused up front -- it must never reach a server that would select it and
+    // then be spoken to in HTTP/1.1.
+    ClientOptions opt;
+    opt.tls.alpn_protocols = std::vector<string>{string("h2")};
+
+    Client c(opt);
+    Request req(Method::Get, to_s("https://127.0.0.1:1/"));
+    auto r = c.request_sync(req);
+    REQUIRE(!r);
+    CHECK(r.error().code() == ErrorCode::InvalidArgument);
 }
 
 #endif // MGHTTP_TLS_NONE

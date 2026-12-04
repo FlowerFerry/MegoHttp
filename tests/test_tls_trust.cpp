@@ -152,7 +152,7 @@ TEST_CASE("backend loads the discovered default trust source when no CA is confi
     TlsConfig cfg;
     cfg.hostname = string("localhost");
     // ca_file deliberately empty.
-    cfg.alpn_protocols.push_back(string("http/1.1"));
+    cfg.alpn_protocols = std::vector<string>{string("http/1.1")};
 
     tls_test_support::HandshakeOutcome out;
     tls_test_support::handshake(cfg, srv.port(), &out);
@@ -177,7 +177,7 @@ TEST_CASE("a discovered but unrelated default trust source is not ignored",
 
     TlsConfig cfg;
     cfg.hostname = string("localhost");
-    cfg.alpn_protocols.push_back(string("http/1.1"));
+    cfg.alpn_protocols = std::vector<string>{string("http/1.1")};
 
     tls_test_support::HandshakeOutcome out;
     tls_test_support::handshake(cfg, srv.port(), &out);
@@ -206,7 +206,7 @@ TEST_CASE("the exported Windows root store is a usable trust source",
 
     TlsConfig cfg;
     cfg.hostname = string("localhost");
-    cfg.alpn_protocols.push_back(string("http/1.1"));
+    cfg.alpn_protocols = std::vector<string>{string("http/1.1")};
 
     tls_test_support::HandshakeOutcome out;
     tls_test_support::handshake(cfg, srv.port(), &out);

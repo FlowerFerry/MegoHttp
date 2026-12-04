@@ -35,12 +35,30 @@ async def main() -> None:
                     help="serve wss:// using the test fixtures' certificate")
     ap.add_argument("--certdir", default="",
                     help="directory holding server-cert.pem / server-key.pem")
+    ap.add_argument("--alpn", default="http/1.1",
+                    help="ALPN protocols to offer, comma separated "
+                         "(empty = advertise none)")
+    ap.add_argument("--alpn-log", default=None,
+                    help="append the ALPN protocol selected for each "
+                         "connection to this file (empty line = none)")
     parent_watchdog.add_argument(ap)
     args = ap.parse_args()
 
     parent_watchdog.start(args.parent_pid)
 
+    def log_alpn(ws):
+        if not args.alpn_log:
+            return
+        try:
+            ssl_obj = ws.transport.get_extra_info("ssl_object")
+            selected = ssl_obj.selected_alpn_protocol() if ssl_obj else None
+            with open(args.alpn_log, "a") as f:
+                f.write((selected or "") + "\n")
+        except Exception:
+            pass
+
     async def handler(ws):
+        log_alpn(ws)
         async for msg in ws:
             await ws.send(msg)
 
@@ -61,6 +79,8 @@ async def main() -> None:
             os.path.join(args.certdir, "server-cert.pem"),
             os.path.join(args.certdir, "server-key.pem"),
         )
+        if args.alpn:
+            ctx.set_alpn_protocols([p for p in args.alpn.split(",") if p])
         kwargs["ssl"] = ctx
 
     server = await websockets.serve(handler, "127.0.0.1", 0, **kwargs)

@@ -162,11 +162,13 @@ namespace megohttp {
         // forbids one object silently driving both identities).
         // Left at its defaults, the backend's platform trust store is used.
         //
-        // ALPN starts as http/1.1 (http_tls_config): this library speaks only
-        // HTTP/1.1, so offering h2/h3 would promise something it cannot do
-        // (task book 9.1). WSS and the internal DoH client reuse this field.
-        // Assign alpn_protocols to override, or clear() it to send no ALPN.
-        TlsConfig tls = http_tls_config();
+        // ALPN: left unset, the HTTP handshake scenarios resolve it to
+        // http/1.1 at connect time (this library speaks only HTTP/1.1, so
+        // offering h2/h3 would promise something it cannot do — task book
+        // 9.1). WSS and the internal DoH client reuse this field. Assign
+        // alpn_protocols to override (http/1.1 only) or to an engaged empty
+        // vector to send no ALPN at all.
+        TlsConfig tls;
 
         // Rejects any duration that cannot be represented as a timer deadline.
         // Called by the Client constructor so a bad option fails immediately
@@ -191,6 +193,18 @@ namespace megohttp {
                     return Error{ErrorCode::InvalidArgument, ErrorPhase::None,
                                  string("proxy is enabled but has no port")};
                 }
+            }
+            // Task book 9.1: an HTTP handshake may advertise http/1.1 only.
+            // Overriding the default is allowed, but a list naming h2/h3 (or
+            // anything else) is refused here instead of being sent: a server
+            // could select a protocol this library cannot speak.
+            if (!is_http_alpn_supported(tls.alpn_protocols)) {
+                return Error{ErrorCode::InvalidArgument, ErrorPhase::None,
+                             string("HTTP ALPN may only advertise http/1.1")};
+            }
+            if (!is_http_alpn_supported(proxy.tls.alpn_protocols)) {
+                return Error{ErrorCode::InvalidArgument, ErrorPhase::None,
+                             string("proxy ALPN may only advertise http/1.1")};
             }
             for (const auto& c : checks) {
                 if (c.d < Duration::zero()) {

@@ -153,10 +153,10 @@ TlsConfig make_config(const char* hostname, const char* ca) {
         const std::string full = fixture_path(ca);
         c.ca_file = string(full.data(), full.size());
     }
-    // TlsConfig's default constructor leaves alpn_protocols empty on purpose:
-    // the library must not offer a protocol the caller did not ask for. These
-    // tests are HTTP-shaped, so they opt in explicitly.
-    c.alpn_protocols.push_back(string("http/1.1"));
+    // TlsConfig leaves alpn_protocols unset on purpose: the library must not
+    // offer a protocol the caller did not ask for. These tests are HTTP-shaped,
+    // so they opt in explicitly (an engaged list, not the scenario default).
+    c.alpn_protocols = std::vector<string>{string("http/1.1")};
     return c;
 }
 

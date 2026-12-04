@@ -2813,6 +2813,17 @@ namespace megohttp {
 #endif
                 if (st->proxy.type == ProxyType::Https) {
                     st->proxy_tls_config = st->options.proxy.tls;
+                    // The proxy handshake is HTTP CONNECT, so it follows the
+                    // same http/1.1-only rule as any other HTTP handshake
+                    // (task book 9.1): resolve the default here and refuse a
+                    // caller list that names h2/h3 instead of sending it.
+                    if (!is_http_alpn_supported(st->proxy_tls_config.alpn_protocols)) {
+                        st->finish(Error{ErrorCode::InvalidArgument, ErrorPhase::None,
+                                         string("proxy ALPN may only advertise http/1.1")});
+                        return;
+                    }
+                    st->proxy_tls_config.alpn_protocols =
+                        effective_http_alpn(st->proxy_tls_config.alpn_protocols);
                     // The proxy's own identity drives SNI and the certificate
                     // check; the target's name must never be used here, which
                     // would validate the proxy as if it were the origin.
@@ -3669,6 +3680,15 @@ namespace megohttp {
             }
 
             TlsConfig cfg = st->options.tls;
+            // Defense in depth: ClientOptions::validate() already refuses such
+            // a list, but the value is sent from here, so the send site keeps
+            // its own guard (task book 9.1: http/1.1 only).
+            if (!is_http_alpn_supported(cfg.alpn_protocols)) {
+                st->fail(Error{ErrorCode::InvalidArgument, ErrorPhase::None,
+                               string("HTTP ALPN may only advertise http/1.1")});
+                return;
+            }
+            cfg.alpn_protocols = effective_http_alpn(cfg.alpn_protocols);
             // Hostname drives both SNI and the certificate identity check, so it
             // must be the URL host -- never the resolved address.
             cfg.hostname = st->request.parsed_url()->host;
@@ -3883,6 +3903,22 @@ namespace megohttp {
 #if MEGOHTTP_HAS_WEBSOCKET
     inline std::shared_ptr<ReconnectingWebSocket> Client::open_websocket(
         string_view url, WebSocketOptions ws_options, WebSocketReconnectPolicy policy) {
+        // ClientOptions::validate() runs once in the constructor. A WebSocket
+        // session must honour the same rejection (bad timeout, unsupported
+        // ALPN, malformed proxy) instead of bypassing it and then using a
+        // configuration the request path would have refused.
+        if (impl_->options_error) {
+            auto bad = std::make_shared<Error>(*impl_->options_error);
+            auto provider = [bad](string, string,
+                                  std::function<void(Result<std::shared_ptr<AsyncByteStream>>)> done) {
+                done(*bad);
+            };
+            auto fail_session = std::make_shared<ReconnectingWebSocket>(
+                impl_->executor, std::move(provider), std::move(ws_options), std::move(policy));
+            fail_session->start(string{}, string{}, Headers{});
+            return fail_session;
+        }
+
         // Parse the ws:// or wss:// URL once, here: the provider below is called
         // once per physical attempt, and re-parsing a fixed URL each time would
         // only add a failure mode.
@@ -4030,6 +4066,14 @@ namespace megohttp {
                                          }
 
                                          TlsConfig cfg = impl->options.tls;
+                                         if (!is_http_alpn_supported(cfg.alpn_protocols)) {
+                                             done(Error{ErrorCode::InvalidArgument,
+                                                        ErrorPhase::None,
+                                                        string("HTTP ALPN may only advertise http/1.1")});
+                                             return;
+                                         }
+                                         cfg.alpn_protocols =
+                                             effective_http_alpn(cfg.alpn_protocols);
                                          if (cfg.hostname.empty()) {
                                              cfg.hostname = to_string(to_view(u.host));
                                          }
