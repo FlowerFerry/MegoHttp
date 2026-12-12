@@ -287,18 +287,18 @@ namespace megohttp {
         uint64_t decoded_bytes_{0};
     };
 
-    ContentDecoderChain::ContentDecoderChain(DecoderLimits limits, OutputCallback on_output)
+    inline ContentDecoderChain::ContentDecoderChain(DecoderLimits limits, OutputCallback on_output)
         : impl_(std::make_unique<Impl>(std::move(limits), std::move(on_output))) {}
 
-    void ContentDecoderChain::push(std::unique_ptr<ContentDecoder> decoder) {
+    inline void ContentDecoderChain::push(std::unique_ptr<ContentDecoder> decoder) {
         impl_->decoders_.push_back(std::shared_ptr<ContentDecoder>(decoder.release()));
     }
 
-    bool ContentDecoderChain::empty() const noexcept {
+    inline bool ContentDecoderChain::empty() const noexcept {
         return impl_->decoders_.empty();
     }
 
-    VoidResult ContentDecoderChain::feed(const uint8_t* data, size_t size) {
+    inline VoidResult ContentDecoderChain::feed(const uint8_t* data, size_t size) {
         if (impl_->decoders_.empty()) {
             return impl_->final_output_(data, size)
                 ? VoidResult{}
@@ -314,12 +314,12 @@ namespace megohttp {
         return impl_->decoders_.front()->feed(data, size);
     }
 
-    VoidResult ContentDecoderChain::flush() {
+    inline VoidResult ContentDecoderChain::flush() {
         if (impl_->decoders_.empty()) return VoidResult{};
         return impl_->decoders_.front()->flush();
     }
 
-    bool ContentDecoderChain::is_finished() const noexcept {
+    inline bool ContentDecoderChain::is_finished() const noexcept {
         if (impl_->decoders_.empty()) return true;
         return impl_->decoders_.front()->is_finished();
     }

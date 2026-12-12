@@ -32,8 +32,9 @@ def run_one(build_dir, name):
     if err_b:
         out += "\n" + err_b.decode("utf-8", "replace").strip()
     # Catch2 v3 format: "All tests passed" appears when there is at least one
-    # assertion; a suite that only skips all cases still exits 0 and prints
-    # "test cases: N | N passed".
+    # assertion. A binary whose cases were all skipped prints "test cases: N |
+    # N skipped" and exits with code 4; only exit code 0 counts as PASS here.
+    # (CTest maps the same code to "Skipped" via SKIP_RETURN_CODE.)
     if "All tests passed" in out and p.returncode == 0:
         return ("PASS", f"{name}: {out.splitlines()[-1]}")
     if "test cases:" in out and "passed" in out and p.returncode == 0:

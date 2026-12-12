@@ -261,12 +261,12 @@ static const std::string& win_bundle() {
     return cached;
 }
 
-string system_ca_bundle_path() {
+inline string system_ca_bundle_path() {
     const std::string& p = win_bundle();
     return p.empty() ? string{} : string(p.data(), p.size());
 }
 
-string system_ca_directory() { return {}; }   // Windows has no hashed CA dir
+inline string system_ca_directory() { return {}; }   // Windows has no hashed CA dir
 
 #elif defined(__APPLE__)
 
@@ -353,26 +353,26 @@ static const std::string& apple_bundle() {
     return cached;
 }
 
-string system_ca_bundle_path() {
+inline string system_ca_bundle_path() {
     const std::string& p = apple_bundle();
     return p.empty() ? string{} : string(p.data(), p.size());
 }
 
-string system_ca_directory() { return {}; }   // No hashed PEM directory on macOS
+inline string system_ca_directory() { return {}; }   // No hashed PEM directory on macOS
 
 #else
 
 // iOS does not expose the system trust store as a PEM bundle. Callers must
 // provide an explicit CA bundle for the OpenSSL/mbedTLS backend, or validate
 // with a platform API outside this header-only library.
-string system_ca_bundle_path() { return {}; }
-string system_ca_directory() { return {}; }
+inline string system_ca_bundle_path() { return {}; }
+inline string system_ca_directory() { return {}; }
 
 #endif
 
 #elif defined(__linux__)
 
-string system_ca_bundle_path() {
+inline string system_ca_bundle_path() {
     static const char* candidates[] = {
         "/etc/ssl/certs/ca-certificates.crt",                      // Debian/Ubuntu
         "/etc/pki/tls/certs/ca-bundle.crt",                        // Fedora/RHEL
@@ -386,26 +386,26 @@ string system_ca_bundle_path() {
     return {};
 }
 
-string system_ca_directory() { return string("/etc/ssl/certs"); }
+inline string system_ca_directory() { return string("/etc/ssl/certs"); }
 
 #else
 
-string system_ca_bundle_path() { return {}; }
-string system_ca_directory() { return {}; }
+inline string system_ca_bundle_path() { return {}; }
+inline string system_ca_directory() { return {}; }
 
 #endif
 
-string env_ca_file() {
+inline string env_ca_file() {
     const char* v = std::getenv("SSL_CERT_FILE");
     return (v && *v) ? string(v) : string{};
 }
 
-string env_ca_path() {
+inline string env_ca_path() {
     const char* v = std::getenv("SSL_CERT_DIR");
     return (v && *v) ? string(v) : string{};
 }
 
-string default_ca_file() {
+inline string default_ca_file() {
     // An explicit environment path REPLACES the platform default rather than
     // extending it, matching OpenSSL's documented behaviour. State it plainly so
     // nobody assumes the two are combined.
@@ -414,7 +414,7 @@ string default_ca_file() {
     return system_ca_bundle_path();
 }
 
-string default_ca_path() {
+inline string default_ca_path() {
     string v = env_ca_path();
     if (!v.empty()) return v;
     return system_ca_directory();
