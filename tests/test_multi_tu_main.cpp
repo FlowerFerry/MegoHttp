@@ -1,4 +1,8 @@
-// Multi-TU link test, part B. See tu_a.cpp for the rationale.
+// Multi-TU link test, main translation unit.
+//
+// The two TUs both include client.hpp and the feature headers; the link fails
+// with a duplicate symbol if any definition in those headers is not `inline`.
+// See test_multi_tu_second.cpp for the per-header coverage note.
 #include <megohttp/client.hpp>
 #include <megohttp/file_source.hpp>
 #include <megohttp/multipart.hpp>
@@ -24,34 +28,34 @@
 #include <cstdio>
 #include <cstring>
 
-int run_tu_a();
-megohttp::string tu_a_make();
+int run_second_tu();
+megohttp::string make_in_second_tu();
 
-// Called from A with a value A built.
-int tu_b_check(const megohttp::string& s) {
-    if (s.size() != 6) return 10;
-    if (std::memcmp(s.data(), "from-a", 6) != 0) return 11;
+// Called from the second TU with a value that TU built.
+int check_cross_tu_value(const megohttp::string& s) {
+    if (s.size() != 11) return 10;                 // "from-second"
+    if (std::memcmp(s.data(), "from-second", 11) != 0) return 11;
     return 0;
 }
 
-// Called from main; also builds a string A consumes via tu_b_check.
-megohttp::string tu_b_make() {
+// Built and checked here; the second TU shares the same inline definitions.
+megohttp::string make_in_main_tu() {
     megohttp::string_builder b;
-    megohttp::detail::sb_append(b, "from-b");
+    megohttp::detail::sb_append(b, "from-main");
     return b.release();
 }
 
 int main() {
-    int rc = run_tu_a();
+    int rc = run_second_tu();
     if (rc != 0) {
-        std::printf("FAIL multi-TU: run_tu_a returned %d\n", rc);
+        std::printf("FAIL multi-TU: run_second_tu returned %d\n", rc);
         return 1;
     }
 
-    // B's own use of the same inline definitions.
-    auto r = megohttp::parse_url("https://tu-b.example.com/");
+    // The main TU's own use of the same inline definitions.
+    auto r = megohttp::parse_url("https://main-tu.example.com/");
     if (!r || r.value().port != 443) {
-        std::printf("FAIL multi-TU: tu_b url parse\n");
+        std::printf("FAIL multi-TU: main TU url parse\n");
         return 2;
     }
 
@@ -59,13 +63,13 @@ int main() {
     h.add("Content-Length", "42");
     auto cl = h.get_uint("content-length");
     if (!cl || *cl != 42) {
-        std::printf("FAIL multi-TU: tu_b headers\n");
+        std::printf("FAIL multi-TU: main TU headers\n");
         return 3;
     }
 
-    megohttp::string sb = tu_b_make();
-    if (sb.size() != 6 || std::memcmp(sb.data(), "from-b", 6) != 0) {
-        std::printf("FAIL multi-TU: tu_b make\n");
+    megohttp::string sb = make_in_main_tu();
+    if (sb.size() != 9 || std::memcmp(sb.data(), "from-main", 9) != 0) {
+        std::printf("FAIL multi-TU: main TU make\n");
         return 4;
     }
 

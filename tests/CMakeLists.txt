@@ -199,7 +199,7 @@ endforeach()
 # Multi-TU link test: proves every non-template definition in the headers is
 # inline. Two TUs that use the same headers must link together.
 # Not a Catch2 binary: it has its own main() and only checks linkage.
-add_executable(test_multi_tu tu_a.cpp tu_b.cpp)
+add_executable(test_multi_tu test_multi_tu_main.cpp test_multi_tu_second.cpp)
 target_link_libraries(test_multi_tu PRIVATE MegoHttp::megohttp)
 mghttp_copy_runtime_dll(test_multi_tu)
 add_test(NAME test_multi_tu COMMAND test_multi_tu)
