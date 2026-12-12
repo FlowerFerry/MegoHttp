@@ -86,8 +86,9 @@ cmake --build build
 ```
 
 The default configuration is: libuv backend, OpenSSL, `std::string` (MemeString
-off), and gzip/Brotli/SSE/WebSocket/DoT/DoH all enabled. `cmake --build` accepts
-`-j N`; keep it modest on a shared machine.
+off), the uvw wrapper on (`MGHTTP_USE_UVW=ON`), gzip/Brotli/SSE/WebSocket/DoT/DoH
+all enabled, and tests/examples built by default. `cmake --build` accepts `-j N`;
+keep it modest on a shared machine.
 
 Verification uses the complete backend × TLS × string matrix — 2 backends
 (libuv / Asio) × 3 TLS modes (OpenSSL / mbedTLS / disabled) × 2 string modes
@@ -97,6 +98,29 @@ configurations in total. `tests/build_matrix.py` builds them and
 (`-DMGHTTP_BACKEND_LIBUV=OFF -DMGHTTP_BACKEND_ASIO=ON`, `-DMGHTTP_TLS_*`,
 `-DMGHTTP_USE_MEMESTRING=OFF`, `-DMGHTTP_USE_UVW=OFF`).
 
+### Using it in your project
+
+MegoHttp is header-only, but it is consumed as a CMake package: install the build
+once, then point your project at that prefix.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix /path/to/megohttp
+```
+
+```cmake
+find_package(MegoHttp CONFIG REQUIRED)
+target_link_libraries(app PRIVATE MegoHttp::megohttp)
+```
+
+Configure your project with `-DCMAKE_PREFIX_PATH=/path/to/megohttp`. The package
+recreates the dependency targets it was built with (OpenSSL or mbedTLS, fmt,
+zlib), so those must be discoverable if they came from system packages. With
+`MGHTTP_USE_MEMESTRING=ON` the runtime needs `libmeme_string.dll` on `PATH` or
+next to the executable; the import library is installed, the DLL is not.
+`tests/consumer/` is the executable form of this snippet.
+
 ### Tests
 
 ```bash
@@ -105,19 +129,26 @@ python tests/run_tests.py build
 
 `run_tests.py` discovers `<build-dir>/tests/test_*.exe` and classifies each
 binary by its own summary: Catch2 v3 prints
-`All tests passed (N assertions in M test cases)` (or
-`test cases: N | ... passed ...` when every case is skipped and the binary still
-exits 0), and the multi-translation-unit link test prints `[PASS]`. A run whose
-output matches none of those is reported as `FAIL`.
+`All tests passed (N assertions in M test cases)`, and the multi-translation-unit
+link test prints `[PASS]`. A run whose output matches none of those is reported
+as `FAIL`.
+
+When every case in a binary is skipped, Catch2 prints `test cases: N | N skipped`
+and exits with code **4**, not 0. `run_tests.py` accepts only exit code 0, so such
+a binary is reported as `FAIL`: that is the harness saying an optional fixture is
+missing (for example Python's `websockets` package for `test_websocket_interop`),
+not that the library failed. CTest reports the same exit code as `Skipped` because
+`tests/CMakeLists.txt` sets `SKIP_RETURN_CODE 4` for those suites.
 
 Two harness caveats:
 
 - Binaries produced by the **Visual Studio generator** land in
   `<build-dir>/tests/Release/`, which `run_tests.py` does not scan. Use
   `tests/run_matrix.py` for those configurations, or run the binaries directly.
-- `ctest` is not used for this project's routine test runs: it hung on the
-  reference Windows host, so use `run_tests.py` / `run_matrix.py`, or run the
-  binaries directly.
+- Routine local runs use `run_tests.py` / `run_matrix.py`. CI runs the suites
+  through `ctest` (including the skip mapping above); a full local ctest run hung
+  once on the reference Windows host, which is why it is not the daily driver
+  here.
 
 ### CI
 
@@ -157,10 +188,10 @@ device run, and device testing is a separate step.
 
 ### Examples
 
-All twenty-four examples live in `examples/`, each gated
-on the feature it demonstrates so a build with that feature off prints a `skip`
-line instead of failing — from sync GET and future/callback forms through external
-loops, HTTPS with a custom CA, multipart upload/streaming, SSE, WebSocket
+`examples/` contains twenty-four example programs, each gated on the feature it
+demonstrates: when that feature is off, CMake does not build the example at all
+(there is no skip placeholder) — from sync GET and future/callback forms through
+external loops, HTTPS with a custom CA, multipart upload/streaming, SSE, WebSocket
 (echo, permessage-deflate negotiation, streaming compression, reconnects with
 credential refresh and re-negotiation) and proxies (HTTP/SOCKS5 with a cookie jar,
 HTTPS proxy to HTTP, HTTPS proxy to HTTPS with separate proxy/target CAs, WSS
@@ -180,22 +211,33 @@ The coroutine example additionally needs `-DCMAKE_CXX_STANDARD=20
 
 ## Minimal usage
 
-Synchronous:
+The snippets below are fragments that share one `client` created by the first
+example; variables such as `req`, `url`, `ws_opts` and `ws_policy` are yours to
+supply. Synchronous (`get_sync` blocks the calling thread; do not call it from the
+thread that drives this Client's executor — from `main()` it is always safe):
 
 ```cpp
 #include <megohttp/client.hpp>
 
+#include <cstdio>
+
 int main() {
-    megohttp::Client client;
+    megohttp::Client client;   // owns its own loop thread
     auto r = client.get_sync("http://example.com/");
-    if (!r) {
-        // r.error().code() / r.error().phase() / r.error().message()
+    if (!r) {                  // transport / protocol failure only
+        std::printf("request failed: code=%d phase=%d\n",
+                    static_cast<int>(r.error().code()),
+                    static_cast<int>(r.error().phase()));
         return 1;
     }
-    // 4xx/5xx are valid HTTP transactions: Result is success, the status is in head().
-    const int status = r.value().head().status_code;
-    const auto body  = r.value().body_text();
-    return status == 200 && !body.empty() ? 0 : 1;
+
+    const megohttp::Response& resp = r.value();
+    std::printf("status %d, %zu bytes\n",
+                resp.head().status_code, resp.body_bytes().size());
+    // Example policy: any parsed response is success. 4xx/5xx are HTTP
+    // transactions, not library errors; inspect head().status_code if you need
+    // to react to them. Redirects are returned as-is unless enabled.
+    return 0;
 }
 ```
 
@@ -208,7 +250,8 @@ auto handle = client.get("http://example.com/",
         if (!r) return;                       // Cancelled arrives here too
         // use r.value()
     });
-handle.cancel();                              // any thread, idempotent
+// From a timeout, another thread, a UI action -- idempotent:
+handle.cancel();
 ```
 
 Request-body compression (off by default; buffered `set_body` only — a
@@ -243,7 +286,17 @@ terminating chunk):
 
 ```cpp
 megohttp::Request req(megohttp::Method::Post, "http://example.com/upload");
-req.set_body_source(source);                       // streaming upload
+
+// A BodySource is a pull callback: return (chunk, eof). An empty chunk with
+// eof=false means "not ready, ask again"; the view must stay valid until the
+// next call. This one sends one chunk and then reports EOF.
+megohttp::Request::BodySource source =
+    []() -> megohttp::Result<std::pair<megohttp::string_view, bool>> {
+        static const char payload[] = "hello";
+        return std::make_pair(megohttp::string_view(payload), true);
+    };
+req.set_body_source(source);                       // streaming upload (chunked)
+
 megohttp::Headers tr;
 tr.add("X-Checksum", "...");                       // known up front
 req.set_trailers(tr);
@@ -264,7 +317,7 @@ File upload (`FileSource` reads on a worker thread with a bounded queue;
 #include <megohttp/file_source.hpp>
 
 auto opened = megohttp::FileSource::open("big.bin");
-if (!opened) return;                              // open failure is synchronous
+if (!opened) return 1;                            // open failure is synchronous
 auto file = opened.value();
 
 megohttp::Request req(megohttp::Method::Post, "http://example.com/upload");
@@ -276,30 +329,56 @@ A multipart file field can take a path directly; the builder keeps the exact
 `Content-Length`:
 
 ```cpp
+#include <megohttp/multipart.hpp>
+
 megohttp::MultipartBuilder form;
-form.add_file_field("file", "big.bin", "application/octet-stream", "big.bin");
-form.apply_to(req);
+if (!form.add_file_field("file", "big.bin", "application/octet-stream", "big.bin")) {
+    return;                                    // the file could not be opened
+}
+if (!form.apply_to(req)) {
+    return;                                    // body/framing already set on req
+}
 ```
+Both overloads return `VoidResult`; check them. `apply_to` also sets the
+`Content-Type: multipart/form-data; boundary=...` header and keeps the exact
+`Content-Length` when every file size is known.
 
 SSE backpressure (optional `SseFlow`; pause granularity is a line/event
 boundary, retained bytes are capped at 4 MiB by default):
 
 ```cpp
 megohttp::Request req(megohttp::Method::Get, "http://example.com/events");
+req.headers().set("Accept", "text/event-stream");
+
 auto flow = std::make_shared<megohttp::Request::SseFlow>();
 req.set_sse_callback(
     [flow](const megohttp::SseEvent& e) {
-        // Handle the event; call flow->pause() if you need to stop for a while.
+        // Runs on the I/O thread. Process the event; call flow->pause() here
+        // (or from any thread) if you need time. Retained bytes while paused
+        // are bounded by max_paused_buffer_bytes (4 MiB default).
+        (void)e;
         return megohttp::VoidResult{};
     },
     {},                       // SseParser::Limits, e.g. max_paused_buffer_bytes
     flow);
-flow->resume();               // any thread; replays retained bytes and resumes reads
-// SseSession: session->pause_receive() / resume_receive() / is_receive_paused()
+
+// Submit asynchronously: the stream is long-lived, so do not block on it.
+auto handle = client.request(req, [](megohttp::Result<megohttp::Response> r) {
+    // Terminal result: success for a clean EOF, error for transport/cancel.
+});
+
+// Later, from any thread (a worker, a timer, another event):
+flow->resume();               // replays retained bytes and resumes reads
 ```
 
+`SseSession` (reconnect + `Last-Event-ID`) exposes `pause_receive()` /
+`resume_receive()` / `is_receive_paused()` with the same line/event-boundary
+semantics.
+
 WebSocket incremental send (one logical message, possibly many frames;
-compressed per chunk when permessage-deflate is active):
+compressed per chunk when permessage-deflate is active). Call it after the
+session reports open: `open_websocket()` returns before the handshake finishes,
+and sending earlier fails with `WsNotOpen`.
 
 ```cpp
 auto ws = client.open_websocket(url, ws_opts, ws_policy);
@@ -383,15 +462,16 @@ default to `0`, which inherits `max_message_size`):
 
 All three limits are inclusive (a frame or message of exactly the limit is
 accepted), and the frame limit covers control frames too - inbound and
-outbound: a frame we encode is 2-byte header + 4-byte mask + payload, and a
-`max_frame_size` too small to hold one makes the send fail with
-`WsFrameTooLarge`. The wire message limit is checked from the length field
-before the payload is buffered, so an oversized frame is refused instead of
-being read into memory first. A compressed message may be tiny on the wire and
-still be refused for its decoded size, and the reverse.
+outbound: an encoded frame carries its length header (2 bytes for payloads up
+to 125 bytes, 4 or 10 bytes above that; control frames always use the 2-byte
+form), a 4-byte mask, and the payload. A `max_frame_size` too small to hold one
+makes the send fail with `WsFrameTooLarge`. The wire message limit is checked
+from the length field before the payload is buffered, so an oversized frame is
+refused instead of being read into memory first. A compressed message may be
+tiny on the wire and still be refused for its decoded size, and the reverse.
 
-WebSocket incremental receive (once set, `on_message` is not called; returning
-false from `data` requests a pause):
+WebSocket incremental receive (set after `on_open`; once set, `on_message` is
+not called and returning false from `data` requests a pause):
 
 ```cpp
 ws->set_incremental_message_callbacks(
@@ -415,7 +495,9 @@ still delivered while paused. Pausing inside a frame (saving the inflate state)
 is not implemented.
 
 C++20 coroutines (`Task` is eager, single-consumer, has no `Task<void>`, and
-there is no `spawn()`):
+there is no `spawn()` or blocking `get()`; `examples/coroutine_get.cpp` shows a
+`main()` driver that keeps the Task alive until `done()` and calls
+`await_resume()` once, while another coroutine can simply `co_await` it):
 
 ```cpp
 megohttp::Task<int> fetch(megohttp::Client& client) {

@@ -1,7 +1,25 @@
 // Multi-TU link test, part B. See tu_a.cpp for the rationale.
-#include <megohttp/url.hpp>
-#include <megohttp/headers.hpp>
-#include <megohttp/error.hpp>
+#include <megohttp/client.hpp>
+#include <megohttp/file_source.hpp>
+#include <megohttp/multipart.hpp>
+
+// The big translation units must be part of this link too: client.hpp pulls
+// tls_stream.hpp / content_decoder.hpp / the feature headers, and any
+// out-of-class definition missing `inline` there becomes a duplicate symbol
+// only when two TUs include them. The single-header TUs above never caught
+// that (tls_trust and ContentDecoderChain used to be non-inline).
+#if MEGOHTTP_HAS_SSE
+#include <megohttp/sse_session.hpp>
+#endif
+#if MEGOHTTP_HAS_WEBSOCKET
+#include <megohttp/websocket_reconnect.hpp>
+#endif
+#if MEGOHTTP_HAS_DOT
+#include <megohttp/resolver_dot.hpp>
+#endif
+#if MEGOHTTP_HAS_DOH
+#include <megohttp/resolver_doh.hpp>
+#endif
 
 #include <cstdio>
 #include <cstring>
