@@ -321,7 +321,7 @@ if (!opened) return 1;                            // open failure is synchronous
 auto file = opened.value();
 
 megohttp::Request req(megohttp::Method::Post, "http://example.com/upload");
-if (!file->attach_to(req)) return;                // Content-Length when known
+if (!file->attach_to(req)) return 1;              // Content-Length when known
 auto r = client.request_sync(req);                // no file I/O on the I/O thread
 ```
 
