@@ -58,6 +58,37 @@ namespace redirect_detail {
         return status == 307 || status == 308;
     }
 
+    // Url paths start with '/'. Remove only literal dot segments; preserve
+    // empty segments, trailing slashes and percent-encoded bytes (RFC 3986 §5.2.4).
+    inline Result<Url> parse_redirect_target(string_view target) {
+        auto parsed = parse_url(target);
+        if (!parsed) return parsed;
+        auto& path = parsed.value().path;
+        const auto n = static_cast<size_t>(path.size());
+        const char* p = path.data();
+        fmt::memory_buffer out;
+        for (size_t start = 1; start <= n; ) {
+            size_t end = start;
+            while (end < n && p[end] != '/') ++end;
+            const bool dot = end - start == 1 && p[start] == '.';
+            const bool parent = end - start == 2 && p[start] == '.' && p[start + 1] == '.';
+            if (parent && out.size()) {
+                size_t cut = out.size();
+                while (cut && out[cut - 1] != '/') --cut;
+                out.resize(cut ? cut - 1 : 0);
+            }
+            if (!dot && !parent) {
+                out.push_back('/');
+                out.append(p + start, p + end);
+            } else if (end == n) {
+                out.push_back('/');
+            }
+            start = end + 1;
+        }
+        path = detail::sb_release(out);
+        return parsed;
+    }
+
     // Resolves a Location value against the URL that produced it.
     //
     // Location is frequently relative ("/next", "next", "?q=2"), so it cannot go
@@ -89,17 +120,19 @@ namespace redirect_detail {
                 break;
             }
         }
-        if (loc.empty()) {
-            return Error{ErrorCode::HttpInvalidResponse, ErrorPhase::Receive,
-                         string("redirect Location is only a fragment")};
+        if (loc.empty()) return base;
+        if (loc.data()[0] == '?') {
+            Url next = base;
+            next.has_query = true;
+            next.query = string(loc.data() + 1, static_cast<string::size_type>(loc.size() - 1));
+            return next;
         }
 
         // Absolute: has a scheme. Hand it to the real parser so every rule
         // (IDNA, port validation, scheme whitelist) applies identically.
-        for (size_t i = 0; i + 2 < static_cast<size_t>(loc.size()); ++i) {
-            if (loc.data()[i] == ':' && loc.data()[i+1] == '/' && loc.data()[i+2] == '/') {
-                return parse_url(loc);
-            }
+        for (size_t i = 0; i < static_cast<size_t>(loc.size()); ++i) {
+            if (loc.data()[i] == '/' || loc.data()[i] == '?') break;
+            if (loc.data()[i] == ':') return parse_redirect_target(loc);
         }
 
         // Scheme-relative: "//host/path" borrows the base scheme.
@@ -133,7 +166,7 @@ namespace redirect_detail {
             }
         }
         detail::sb_append(b, loc);
-        return parse_url(to_view(b.release()));
+        return parse_redirect_target(to_view(b.release()));
     }
 
     // Headers that must not follow a cross-origin redirect. Task book 8.3 names

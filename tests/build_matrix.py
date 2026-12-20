@@ -4,7 +4,9 @@ run_matrix.py only RUNS existing binaries; a stale build tree silently reports
 the previous numbers. This script rebuilds first so a green matrix actually
 reflects the current source.
 """
-import io
+from pathlib import Path
+import shlex
+import shutil
 import os
 import subprocess
 import sys
@@ -13,8 +15,7 @@ import sys
 # core left free (16 -> 4, 8 -> 2, 6 -> 1).
 JOBS = max(1, min((os.cpu_count() or 4) // 4, (os.cpu_count() or 4) - 2))
 
-R = r'D:\_mego_openlib\MegoHttp'
-VCVARS = r'D:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+R = Path(__file__).resolve().parents[1]
 
 CONFIGS = [
     # --- libuv + OpenSSL -----------------------------------------------------
@@ -41,27 +42,44 @@ CONFIGS = [
 ]
 
 
-for name, extra in CONFIGS:
-    bat = os.path.join(R, f'_cfg_{name}.bat')
-    cfgdir = name
-    lines = [
-        '@echo off',
-        f'call "{VCVARS}" >nul 2>&1',
-        f'cd /d "{R}"',
-        f'cmake -S . -B {cfgdir} {extra} -DMGHTTP_BUILD_TESTS=ON > log_{name}.txt 2>&1',
-        'if errorlevel 1 exit /b 1',
-        f'cmake --build {cfgdir} --config Release -j{JOBS} >> log_{name}.txt 2>&1',
-        'exit /b %errorlevel%',
-    ]
-    io.open(bat, 'w', encoding='ascii', newline='\r\n').write('\r\n'.join(lines) + '\r\n')
-    p = subprocess.run(['cmd', '/c', bat], cwd=R, capture_output=True, timeout=900)
-    log = io.open(os.path.join(R, f'log_{name}.txt'), encoding='utf-8', errors='replace').read()
-    errs = [l for l in log.splitlines() if 'error C' in l or 'CMake Error' in l]
-    if p.returncode != 0:
-        print(f'{name:24s} BUILD FAIL ({len(errs)})', flush=True)
-        for e in errs[:4]:
-            print('   ', e[:180], flush=True)
-        sys.exit(1)
-    print(f'{name:24s} build OK', flush=True)
+def compiler_env():
+    vcvars = os.environ.get('MGHTTP_VCVARS')
+    if os.name != 'nt' or (not vcvars and shutil.which('cl')):
+        return None
+    if not vcvars:
+        tool = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+        path = subprocess.check_output([tool, '-latest', '-products', '*', '-requires',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath',
+            '-utf8'], encoding='utf-8-sig').strip()
+        vcvars = Path(path) / 'VC/Auxiliary/Build/vcvars64.bat'
+    if not Path(vcvars).is_file():
+        sys.exit('Set MGHTTP_VCVARS to vcvars64.bat or use a developer shell')
+    output = subprocess.check_output(
+        f'cmd /d /u /c call "{vcvars}" >nul && set', encoding='utf-16-le')
+    return dict(line.split('=', 1) for line in output.splitlines()
+                if '=' in line and not line.startswith('='))
 
-print('ALL BUILDS OK', flush=True)
+
+def main():
+    only = os.environ.get('MGHTTP_MATRIX_CONFIGS', '').strip()
+    wanted = {s.strip() for s in only.split(',')} if only else set(dict(CONFIGS))
+    if not wanted <= set(dict(CONFIGS)):
+        sys.exit('Unknown configuration: ' + only)
+    env = compiler_env()
+    for name, extra in CONFIGS:
+        if name not in wanted:
+            continue
+        log = R / f'log_{name}.txt'
+        with log.open('wb') as output:
+            for args in (['-S', '.', '-B', name, *shlex.split(extra), '-DMGHTTP_BUILD_TESTS=ON'],
+                         ['--build', name, '--config', 'Release', f'-j{JOBS}']):
+                p = subprocess.run(['cmake', *args], cwd=R, env=env, stdout=output,
+                                   stderr=subprocess.STDOUT, timeout=900)
+                if p.returncode:
+                    sys.exit(f'{name} BUILD FAIL: {log}')
+        print(f'{name:24s} build OK', flush=True)
+    print('ALL BUILDS OK', flush=True)
+
+
+if __name__ == '__main__':
+    main()

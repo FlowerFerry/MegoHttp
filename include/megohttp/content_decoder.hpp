@@ -62,6 +62,15 @@ namespace megohttp {
 
         // Whether the decoder has finished (flush called and all output emitted).
         virtual bool is_finished() const noexcept = 0;
+
+    protected:
+        friend class ContentDecoderChain;
+        // Retain at most one compressed input span per layer, not expanded output.
+        bool paused_{false};
+        std::vector<uint8_t> pending_input_;
+        void retain_input(const uint8_t* p, size_t n) {
+            if (n) pending_input_.assign(p, p + n);
+        }
     };
 
     // --- Chain -----------------------------------------------------------
@@ -85,6 +94,9 @@ namespace megohttp {
 
         // Returns whether the chain contains any decoders.
         bool empty() const noexcept;
+        // Pause from the output callback after accepting the current chunk.
+        void pause() noexcept;
+        VoidResult resume();
 
         // ContentDecoder interface
         VoidResult feed(const uint8_t* data, size_t size) override;
@@ -101,17 +113,20 @@ namespace megohttp {
     };
 
     // --- Factory functions (backend-specific) ----------------------------
-    // Each factory returns nullopt when the encoding is not compiled in.
+    // Unsupported encodings return nullptr. No-argument overloads validate
+    // the stream and discard output; pass a callback to consume decoded bytes.
+    std::unique_ptr<ContentDecoder> make_gzip_decoder(ContentDecoderChain::OutputCallback);
+    std::unique_ptr<ContentDecoder> make_brotli_decoder(ContentDecoderChain::OutputCallback);
+    std::unique_ptr<ContentDecoder> make_deflate_decoder(ContentDecoderChain::OutputCallback);
 
-    // "gzip" (RFC 1952, wbits=31). Returns ContentEncodingUnsupported if
-    // gzip is not compiled in.
+    // "gzip" (RFC 1952, wbits=31).
     std::unique_ptr<ContentDecoder> make_gzip_decoder();
 
-    // "br" (RFC 7932, Brotli). Returns ContentEncodingUnsupported if
-    // brotli is not compiled in.
+    // "br" (RFC 7932, Brotli).
     std::unique_ptr<ContentDecoder> make_brotli_decoder();
 
     // "deflate" (RFC 1950/1951 zlib-wrapped DEFLATE, wbits=15).
+    // Like the request encoder, this requires zlib independently of HTTP gzip.
     // Note: this is NOT the same as the DEFLATE used by permessage-deflate
     // (which is raw DEFLATE, wbits=-15).
     std::unique_ptr<ContentDecoder> make_deflate_decoder();

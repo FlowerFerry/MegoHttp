@@ -163,7 +163,6 @@ namespace megohttp {
         void attach(std::shared_ptr<WebSocketSession> session);
         void handle_disconnect(const Error& err);
         void finish_session(const Error& reason);
-        void finish_session_clean();
 
         std::shared_ptr<Executor> executor_;
         WsStreamProvider provider_;
@@ -217,7 +216,7 @@ namespace megohttp {
         std::atomic<uint64_t> generation_{0};
 
         // Stable-connection bookkeeping for the budget reset rule.
-        TimePoint connected_at_{};
+        std::optional<TimePoint> connected_at_;
         // Start of the LOGICAL session; the total-duration budget is measured
         // from here and never refreshed by a reconnect.
         TimePoint session_start_{};

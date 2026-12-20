@@ -52,6 +52,12 @@ namespace megohttp {
         std::optional<AddressList> get(const string& host, uint16_t port,
                                        uint16_t qtype);
 
+        // Preserve a resolver's negative error without changing get()'s empty-list sentinel.
+        std::optional<Result<AddressList>> get_result(const string& host, uint16_t port,
+                                                       uint16_t qtype);
+        void put_negative_error(const string& host, uint16_t port, uint16_t qtype,
+                                uint32_t neg_ttl, std::optional<Error> error);
+
         // Store a positive answer with its TTLs. `ttl_seconds` is the minimum
         // TTL across the answer records.
         void put_positive(const string& host, uint16_t port, uint16_t qtype,
@@ -80,7 +86,7 @@ namespace megohttp {
         struct Entry {
             AddressList answers;
             Clock::time_point expires;
-            bool negative{false};   // true = NXDOMAIN/NODATA sentinel
+            std::optional<Error> negative_error;
         };
 
         static std::string key(const string& host, uint16_t port, uint16_t qtype);

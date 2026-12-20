@@ -307,6 +307,72 @@ TEST_CASE("reconnecting ws: backoff is driven by an injected clock, not by sleep
 #endif
 }
 
+TEST_CASE("reconnecting ws: local close publishes one clean outcome",
+          "[websocket][reconnect][session-end]") {
+    auto exec = make_executor();
+    auto stream = std::make_shared<FakeStream>();
+    WsStreamProvider provider = [stream](string, string, auto done) {
+        done(Result<std::shared_ptr<AsyncByteStream>>(stream));
+    };
+    auto ws = std::make_shared<ReconnectingWebSocket>(
+        exec, provider, WebSocketOptions{}, WebSocketReconnectPolicy{});
+    std::atomic<int> ends{0};
+    auto ended = [&](const Error* e) { ends += e ? 100 : 1; };
+    ws->start("host", "/", {});
+    REQUIRE(wait_until([&] { return ws->is_open(); }));
+    SECTION("already subscribed") { ws->on_session_end(ended); ws->close(); }
+    SECTION("late subscriber") { ws->close(); ws->on_session_end(ended); }
+    ws->close();
+    REQUIRE(wait_until([&] { return ends.load() != 0; }));
+    ws->on_session_end(ended);
+    stream->fail_read();
+    std::atomic<bool> drained{false};
+    exec->post([&] { drained = true; });
+    REQUIRE(wait_until([&] { return drained.load(); }));
+    CHECK(ends.load() == 1);
+#if MGHTTP_BACKEND_LIBUV
+    std::dynamic_pointer_cast<libuv_backend::UvExecutor>(exec)->shutdown();
+#else
+    std::dynamic_pointer_cast<asio_backend::AsioExecutor>(exec)->shutdown();
+#endif
+}
+
+TEST_CASE("reconnecting ws: stable credit applies only to the connection that earned it",
+          "[websocket][reconnect][clock]") {
+    auto exec = make_executor();
+    auto stream = std::make_shared<FakeStream>();
+    int calls = 0;
+    WsStreamProvider provider = [&](string, string, auto done) {
+        if (++calls == 1) done(Result<std::shared_ptr<AsyncByteStream>>(stream));
+        else if (calls <= 4) // Bound even a broken infinite retry loop.
+            done(Error{ErrorCode::ConnectFailed, ErrorPhase::TcpConnect, string("offline")});
+    };
+    TimePoint time{};
+    WebSocketReconnectPolicy policy;
+    policy.enabled = true;
+    policy.backoff.max_attempts = 2;
+    policy.minimum_stable_connection_duration = 100ms;
+    ReconnectingWebSocket::TestHooks hooks;
+    hooks.now = [&] { return time; };
+    hooks.schedule_after = [&](megohttp::Duration d, auto fn) { time += d; fn(); };
+    auto ws = std::make_shared<ReconnectingWebSocket>(exec, provider, WebSocketOptions{}, policy, hooks);
+    int ends = 0;
+    ws->on_session_end([&](const Error* e) { if (e && e->code() == ErrorCode::ConnectFailed) ++ends; });
+    ws->start("host", "/", {});
+    REQUIRE(ws->is_open());
+    time += 1s;
+    stream->fail_read();
+    CHECK(calls == 3);
+    CHECK(ws->reconnect_attempts() == 2);
+    CHECK(ends == 1);
+    CHECK_FALSE(ws->is_reconnecting());
+#if MGHTTP_BACKEND_LIBUV
+    std::dynamic_pointer_cast<libuv_backend::UvExecutor>(exec)->shutdown();
+#else
+    std::dynamic_pointer_cast<asio_backend::AsioExecutor>(exec)->shutdown();
+#endif
+}
+
 TEST_CASE("reconnecting ws: a stable connection decays the budget on virtual time",
           "[websocket][reconnect][clock]") {
     // The decay rule is the one that stops a flapping server from retrying

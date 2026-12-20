@@ -395,6 +395,82 @@ TEST_CASE("a redirect that is not followed is a final head",
     srv.stop();
 }
 
+TEST_CASE("representation metadata on a bodyless response does not start decoding", "[head-callback]") {
+    DelayedServer srv;
+    REQUIRE(srv.start());
+    Method method = Method::Get;
+    std::string status;
+    SECTION("HEAD") { method = Method::Head; status = "200 OK"; }
+    SECTION("204") { status = "204 No Content"; }
+    SECTION("304") { status = "304 Not Modified"; }
+    Client client;
+    for (const char* encoding : {"gzip", "br"}) {
+        srv.push({"HTTP/1.1 " + status + "\r\nContent-Encoding: " + encoding +
+                  "\r\nConnection: close\r\n\r\n", "", 0});
+        auto r = client.request_sync(Request(method, to_owning(url_for(srv.port()))));
+        REQUIRE(r);
+        CHECK(r.value().head().headers.get("content-encoding").has_value());
+    }
+}
+
+TEST_CASE("retry distinguishes silence from an incomplete response", "[retry][attempt]") {
+    DelayedServer srv;
+    REQUIRE(srv.start());
+    bool silent = false;
+    SECTION("no bytes") { silent = true; srv.push({"", "", 0}); }
+    SECTION("partial status") { srv.push({"HTTP/1.1 20", "", 0}); }
+    SECTION("interim head") { srv.push({"HTTP/1.1 103 Early Hints\r\n\r\n", "", 0}); }
+    srv.push({ok_head(2), "ok", 0});
+    ClientOptions opts;
+    opts.retry.max_retries = 1;
+    opts.retry.base_delay = std::chrono::milliseconds(1);
+    Client c(opts);
+    auto result = c.request_sync(Request(Method::Get, to_owning(url_for(srv.port()))));
+    CHECK(static_cast<bool>(result) == silent);
+    CHECK(srv.accepts() == (silent ? 2u : 1u));
+    c.shutdown();
+    srv.stop();
+}
+
+TEST_CASE("a 503 cannot mask response processing failures", "[retry][attempt]") {
+    DelayedServer srv;
+    REQUIRE(srv.start());
+    ClientOptions opts;
+    opts.retry.max_retries = 1;
+    opts.retry.base_delay = std::chrono::milliseconds(1);
+    Client c(opts);
+    Request req(Method::Get, to_owning(url_for(srv.port())));
+    std::atomic<int> heads{0};
+    bool throws = false;
+    std::atomic<int> terminals{0};
+    std::atomic<bool> sink_error{false};
+    req.set_body_sink([](string_view) { return true; }, [&](VoidResult result) {
+        sink_error = !result && result.error().code() == ErrorCode::Unknown;
+        ++terminals;
+    }, std::make_shared<Request::BodySinkFlow>());
+    SECTION("head callback") { throws = true; }
+    SECTION("truncated body") {}
+    srv.push({"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 1\r\n\r\n",
+              throws ? "x" : "", 0});
+    srv.push({ok_head(2), "ok", 0});
+    req.set_head_callback([&](const ResponseHead&) {
+        ++heads;
+        if (throws) throw std::runtime_error("head callback failure");
+    });
+    auto result = c.request_sync(req);
+    CHECK(srv.accepts() == 1);
+    CHECK(heads.load() == 1);
+    CHECK(terminals.load() == 1);
+    if (throws) CHECK(sink_error.load());
+    REQUIRE(!result);
+    if (throws) {
+        CHECK(result.error().code() == ErrorCode::Unknown);
+        CHECK(result.error().phase() == ErrorPhase::Receive);
+    }
+    c.shutdown();
+    srv.stop();
+}
+
 TEST_CASE("each retry attempt delivers its own head",
           "[head-callback][client][retry]") {
     DelayedServer srv;
@@ -421,8 +497,13 @@ TEST_CASE("each retry attempt delivers its own head",
         seen.push_back(h.status_code);
     });
 
+    std::atomic<int> terminals{0};
+    req.set_body_sink([](string_view) { return true; }, [&](VoidResult r) {
+        terminals += r ? 1 : 100;
+    }, std::make_shared<Request::BodySinkFlow>());
     auto r = c.request_sync(req);
     REQUIRE(r);
+    CHECK(terminals.load() == 1);
     CHECK(r.value().head().status_code == 200);
 
     std::lock_guard<std::mutex> g(m);

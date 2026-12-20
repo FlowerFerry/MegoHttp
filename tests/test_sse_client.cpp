@@ -48,8 +48,8 @@ namespace {
     class TinySseServer {
     public:
         explicit TinySseServer(std::string body,
-                               std::string content_type = "text/event-stream")
-            : body_(std::move(body)), ctype_(std::move(content_type)) {}
+                               std::string content_type = "text/event-stream", bool gzip = false)
+            : body_(std::move(body)), ctype_(std::move(content_type)), gzip_(gzip) {}
         ~TinySseServer() { stop(); }
 
         bool start() {
@@ -106,7 +106,8 @@ namespace {
             // Send SSE response.
             std::string resp =
                 "HTTP/1.1 200 OK\r\n"
-                "Content-Type: " + ctype_ + "\r\n"
+                "Content-Type: " + ctype_ + "\r\n" +
+                (gzip_ ? "Content-Encoding: gzip\r\n" : "") +
                 "Connection: close\r\n"
                 "Content-Length: " + std::to_string(body_.size()) + "\r\n"
                 "\r\n" + body_;
@@ -116,6 +117,7 @@ namespace {
 
         std::string body_;
         std::string ctype_;
+        bool gzip_;
         uint16_t port_{0};
         sock_t ls_{kInvalidSock};
         std::atomic<bool> running_{false};
@@ -184,11 +186,12 @@ TEST_CASE("Client SSE survives gzipped content-encoding", "[sse][client]") {
 #if !MEGOHTTP_HAS_GZIP
     SKIP("gzip not compiled");
 #else
-    // Build a gzipped SSE body at compile time is too heavy; just verify the
-    // Content-Type check rejects non-SSE types. The actual gzip+SSE combo is
-    // exercised by the Content-Encoding pipeline test.
-    TinySseServer srv("data: plain\n\n");
-    if (!srv.start()) return;
+    // gzip.compress(b"data: plain\n\n", mtime=0)
+    const unsigned char wire[] = {31,139,8,0,0,0,0,0,2,255,75,73,44,73,180,82,40,
+                                  200,73,204,204,227,226,2,0,200,174,47,105,13,0,0,0};
+    TinySseServer srv(std::string(reinterpret_cast<const char*>(wire), sizeof wire),
+                      "text/event-stream", true);
+    REQUIRE(srv.start());
 
     Client cli;
     string url;
@@ -201,23 +204,16 @@ TEST_CASE("Client SSE survives gzipped content-encoding", "[sse][client]") {
     Request req(Method::Get, url);
 
     int count = 0;
-    std::atomic<int> done{0};
-
-    req.set_sse_callback(
-        [&count](const SseEvent& e) {
-            ++count;
-            (void)e;
-            return VoidResult{};
-        });
-
-    cli.request(req, [&done](Result<Response> r) {
-        (void)r;
-        done.store(1);
+    string data;
+    req.set_sse_callback([&](const SseEvent& e) {
+        ++count;
+        data = e.data;
+        return VoidResult{};
     });
-
-    CHECK(wait_until([&] { return done.load() == 1; }));
-    // The Content-Type is text/event-stream → SSE parser should fire.
-    CHECK(count >= 1);
+    auto r = cli.request_sync(req);
+    REQUIRE(r);
+    CHECK(count == 1);
+    CHECK(data == "plain");
 
     cli.shutdown();
     srv.stop();

@@ -10,14 +10,9 @@ find_package(MegoHttp REQUIRED)
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE MegoHttp::megohttp)
 
-# The installed package links libmeme_string.dll at runtime. It is an external,
-# separately-built dependency so it is not part of the install tree; the consumer
-# is responsible for deployment. Copy it next to the executable when it is
-# reachable from this machine.
-if(MSVC)
-    file(GLOB _meme_dll
-         "$ENV{MGHTTP_MEMESTRING_DIR}/*.dll"
-         "D:/_mego_openlib/MemeString/build/Release/libmeme_string.dll")
+# Deploy only the runtime belonging to the selected package.
+if(WIN32 AND MegoHttp_RUNTIME_DIR)
+    file(GLOB _meme_dll "${MegoHttp_RUNTIME_DIR}/*meme_string.dll")
     foreach(_dll IN LISTS _meme_dll)
         if(EXISTS "${_dll}")
             add_custom_command(TARGET consumer POST_BUILD

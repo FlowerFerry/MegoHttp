@@ -1,7 +1,7 @@
 #ifndef MEGOHTTP_BACKEND_TRANSPORT_ASIO_IMPL_HPP_INCLUDED
 #define MEGOHTTP_BACKEND_TRANSPORT_ASIO_IMPL_HPP_INCLUDED
 
-// standalone Asio implementation of TcpStream + connect_race.
+// standalone Asio implementation of TcpStream.
 //
 // The same contract as the libuv backend: one outstanding read and one
 // outstanding write at a time; every callback fires on the strand (the asio
@@ -118,7 +118,9 @@ namespace megohttp {
             return;
         }
 
-        socket_ = std::make_shared<asio::ip::tcp::socket>(*ioc_);
+        // Share the pool's strand even when an external context has several drivers.
+        auto ex = std::static_pointer_cast<asio_backend::AsioExecutor>(asio_executor_);
+        socket_ = std::make_shared<asio::ip::tcp::socket>(ex->strand());
         socket_->open(ep.protocol());
         socket_->async_connect(ep,
             [self = shared_from_this()](const asio::error_code& ec) {
@@ -304,215 +306,6 @@ namespace megohttp {
         if (ioc_ == nullptr) return;
         asio::error_code ec;
         socket_->set_option(asio::ip::tcp::no_delay(enable), ec);
-    }
-
-    // --- connect_race (same structure as the libuv backend) ------------------
-    namespace detail {
-
-        struct RaceState {
-            std::shared_ptr<Executor> executor;
-            AddressList addresses;
-            ConnectOptions options;
-            std::function<void(Result<std::shared_ptr<AsyncByteStream>>)> on_done;
-
-            std::atomic<bool> finished{false};
-            std::atomic<size_t> remaining{0};
-            // Attempts currently connecting. Bounded by max_concurrent_attempts.
-            std::atomic<size_t> in_flight{0};
-            // First address not yet started; survives the transient pump objects.
-            size_t cursor{0};
-            std::shared_ptr<Timer> deadline_timer;
-
-            std::mutex m;
-            Error last_error{ErrorCode::ConnectFailed, ErrorPhase::TcpConnect,
-                             string("no attempt succeeded")};
-            std::vector<std::shared_ptr<AsyncByteStream>> losers;
-
-            // Self-hold: every participant (deadline timer, per-address attempt and
-            // its connect callback) reaches the state through a weak_ptr, so without
-            // this the state would die the moment connect_race() returns and its
-            // local shared_ptr goes out of scope. Released in race_finish().
-            std::shared_ptr<RaceState> self_hold;
-        };
-
-        inline void race_finish(const std::shared_ptr<RaceState>& st,
-                                Result<std::shared_ptr<AsyncByteStream>> result) {
-            if (st->finished.exchange(true)) {
-                // Somebody already won: a live stream reported now is a loser.
-                // It really did connect, so its socket must be closed or the peer
-                // keeps a half-open connection and we leak a descriptor.
-                if (result.has_value() && result.value()) {
-                    auto extra = result.value();
-                    {
-                        std::lock_guard<std::mutex> lk(st->m);
-                        st->losers.push_back(extra);
-                    }
-                    extra->async_close(nullptr);
-                }
-                return;
-            }
-            if (st->deadline_timer) st->deadline_timer->cancel();
-            auto cb = std::move(st->on_done);
-            if (cb) cb(std::move(result));
-        }
-
-        inline AddressList interleave_by_family(AddressList in,
-                                                ConnectOptions::FamilyPreference pref) {
-            if (in.size() < 2) return in;
-            std::vector<ResolvedAddress> v4, v6;
-            for (auto& a : in) {
-                if (a.family == ResolvedAddress::Family::IPv6) v6.push_back(std::move(a));
-                else v4.push_back(std::move(a));
-            }
-            const bool v6_first =
-                (pref == ConnectOptions::FamilyPreference::PreferIPv6) ||
-                (pref == ConnectOptions::FamilyPreference::Unspecified && !v6.empty());
-
-            AddressList out;
-            out.reserve(v4.size() + v6.size());
-            size_t i = 0, j = 0;
-            while (i < v6.size() || j < v4.size()) {
-                if (v6_first) {
-                    if (i < v6.size()) out.push_back(std::move(v6[i++]));
-                    if (j < v4.size()) out.push_back(std::move(v4[j++]));
-                } else {
-                    if (j < v4.size()) out.push_back(std::move(v4[j++]));
-                    if (i < v6.size()) out.push_back(std::move(v6[i++]));
-                }
-            }
-            return out;
-        }
-
-    } // namespace detail
-
-    inline void connect_race(
-        std::shared_ptr<Executor> executor,
-        AddressList addresses,
-        const ConnectOptions& options,
-        std::function<void(Result<std::shared_ptr<AsyncByteStream>>)> on_done) {
-
-        if (addresses.empty()) {
-            if (on_done) {
-                on_done(Error{ErrorCode::ConnectFailed, ErrorPhase::TcpConnect,
-                              string("no address to connect to")});
-            }
-            return;
-        }
-
-        auto st = std::make_shared<detail::RaceState>();
-        st->self_hold = st;
-        st->executor = executor;
-        st->options = options;
-        st->on_done = std::move(on_done);
-        st->addresses = detail::interleave_by_family(std::move(addresses), options.preference);
-        st->remaining.store(st->addresses.size());
-
-        std::weak_ptr<detail::RaceState> weak = st;
-        st->deadline_timer = executor->schedule_after(
-            options.connect_timeout,
-            [weak] {
-                auto s = weak.lock();
-                if (!s) return;
-                detail::race_finish(s, Error{ErrorCode::ConnectTimeout,
-                                             ErrorPhase::TcpConnect,
-                                             string("connection race timed out")});
-                // A timeout retires the race, but in-flight attempts still have to
-                // report. Do not release the hold here; the last one does.
-                if (s->remaining.load() == 0) s->self_hold.reset();
-            });
-
-        // Same pump as the libuv backend: at most max_concurrent_attempts
-        // connecting at once, and every unstarted address is counted down when
-        // the race is decided so the self-hold is released. The two backends have
-        // to agree here, otherwise "which address was attempted" depends on the
-        // build.
-        struct RacePump {
-            std::shared_ptr<detail::RaceState> st;
-
-            static size_t cap_of(const detail::RaceState& s) {
-                return s.options.max_concurrent_attempts == 0
-                           ? s.addresses.size()
-                           : s.options.max_concurrent_attempts;
-            }
-
-            void pump_next() {
-                auto& s = *st;
-                if (s.finished.load()) {
-                    const size_t skipped = s.addresses.size() - s.cursor;
-                    s.cursor = s.addresses.size();
-                    if (skipped != 0) s.remaining.fetch_sub(skipped);
-                    if (s.remaining.load() == 0) s.self_hold.reset();
-                    return;
-                }
-                if (s.cursor >= s.addresses.size()) return;
-                if (s.in_flight.load() >= cap_of(s)) return;
-
-                const size_t index = s.cursor++;
-                const ResolvedAddress address = s.addresses[index];
-                const Duration delay = s.options.attempt_delay * static_cast<int64_t>(index);
-                s.in_flight.fetch_add(1);
-
-                if (delay == Duration::zero()) {
-                    auto self = st;
-                    s.executor->post([self, address]() { RacePump{self}.run_one(address); });
-                } else {
-                    auto self = st;
-                    s.executor->schedule_after(
-                        delay, [self, address]() { RacePump{self}.run_one(address); });
-                }
-                // Fill the pipeline up to the cap rather than starting one
-                // attempt per completion, which would serialise the race.
-                pump_next();
-            }
-
-            void run_one(const ResolvedAddress& address) {
-                auto s = st;
-                if (s->finished.load()) {
-                    s->in_flight.fetch_sub(1);
-                    if (s->remaining.fetch_sub(1) == 1) s->self_hold.reset();
-                    return;
-                }
-
-                auto stream = std::make_shared<TcpStream>(s->executor, address,
-                                                          s->options.connect_timeout);
-                stream->start([s, stream](VoidResult ready) mutable {
-                    s->in_flight.fetch_sub(1);
-                    if (!ready) {
-                        {
-                            std::lock_guard<std::mutex> lk(s->m);
-                            s->last_error = ready.error();
-                        }
-                        if (s->remaining.fetch_sub(1) == 1) {
-                            Error e;
-                            {
-                                std::lock_guard<std::mutex> lk(s->m);
-                                e = s->last_error;
-                            }
-                            detail::race_finish(s, e);
-                            s->self_hold.reset();
-                        } else {
-                            auto again = s;
-                            s->executor->post([again]() { RacePump{again}.pump_next(); });
-                        }
-                        return;
-                    }
-                    std::shared_ptr<AsyncByteStream> as_stream = stream;
-                    const bool last = (s->remaining.fetch_sub(1) == 1);
-                    detail::race_finish(s, std::move(as_stream));
-                    // Released by the last attempt, not inside race_finish: a late
-                    // attempt must still find `st` alive for the loser path.
-                    if (last) {
-                        s->self_hold.reset();
-                    } else {
-                        auto again = s;
-                        s->executor->post([again]() { RacePump{again}.pump_next(); });
-                    }
-                });
-            }
-        };
-
-        st->cursor = 0;
-        executor->post([st]() { RacePump{st}.pump_next(); });
     }
 
 } // namespace megohttp

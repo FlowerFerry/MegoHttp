@@ -10,84 +10,118 @@ namespace megohttp {
     // SseSession implementation
     // -------------------------------------------------------------------------
 
-    inline SseSession::SseSession(std::shared_ptr<Executor> executor,
+    inline SseSession::State::State(std::shared_ptr<Executor> executor,
                                   RequestSubmitter submitter,
                                   Request request,
                                   SseReconnectPolicy reconnect_policy)
         : executor_(std::move(executor))
-        , submitter_(std::move(submitter))
         , request_(std::move(request))
         , reconnect_policy_(std::move(reconnect_policy))
         , session_start_(Clock::now())
         , flow_(std::make_shared<Request::BodySinkFlow>())
     {
+        if (submitter) {
+            submitter_ = [fn = std::move(submitter)](Request req, auto cb, CancelHandle) {
+                fn(std::move(req), std::move(cb));
+            };
+        }
     }
+
+    inline SseSession::SseSession(std::shared_ptr<Executor> executor,
+                                  RequestSubmitter submitter, Request request,
+                                  SseReconnectPolicy policy)
+        : state_(std::make_shared<State>(std::move(executor), std::move(submitter),
+                                         std::move(request), std::move(policy))) {}
 
     inline SseSession::~SseSession() {
         cancel();
     }
 
     inline void SseSession::on_event(EventCallback cb) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        event_cb_ = std::move(cb);
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        state_->event_cb_ = std::move(cb);
     }
 
     inline void SseSession::on_error(ErrorCallback cb) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        error_cb_ = std::move(cb);
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        state_->error_cb_ = std::move(cb);
     }
 
     inline void SseSession::on_complete(CompleteCallback cb) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        complete_cb_ = std::move(cb);
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        state_->complete_cb_ = std::move(cb);
     }
 
     inline void SseSession::start() {
-        if (active_.exchange(true)) {
-            return;  // Already started
+        auto state = state_;  // an inline callback may destroy the session
+        state->start();
+    }
+
+    inline void SseSession::cancel() {
+        auto state = state_;
+        state->cancel();
+    }
+
+    inline bool SseSession::is_active() const { return state_->active_.load(); }
+    inline bool SseSession::is_cancelled() const { return state_->cancelled_.load(); }
+
+    inline void SseSession::deliver_event(const SseEvent& event) {
+        auto state = state_;
+        state->deliver_event(event);
+    }
+
+    inline void SseSession::State::start() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cancelled_.load() || active_.exchange(true)) return;
         }
         attempt_connection();
     }
 
-    inline void SseSession::cancel() {
+    inline void SseSession::State::cancel() {
         if (cancelled_.exchange(true)) {
             return;  // Already cancelled
         }
-        active_.store(false);
-        // A paused request has no outstanding read; let the Client drain and
-        // finish it so the transport/state is not stranded.
+        CancelHandle current;
+        std::shared_ptr<Timer> timer;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            active_.store(false);
+            current = std::move(current_);
+            timer = std::move(reconnect_timer_);
+        }
+        // Either operation may run callbacks inline. Never hold mutex_ here.
+        if (timer) timer->cancel();
+        current.cancel();
         if (flow_) flow_->resume();
         terminate();
     }
 
     inline void SseSession::pause_receive() {
-        if (flow_) flow_->pause();
+        if (state_->flow_) state_->flow_->pause();
     }
 
     inline void SseSession::resume_receive() {
-        if (!flow_ || cancelled_.load() || !active_.load()) return;
+        if (!state_->flow_ || state_->cancelled_.load() || !state_->active_.load()) return;
         // The Client owns the SSE parser and its retained bytes. Resuming the
         // flow posts the parser replay and read restart onto the I/O context.
-        flow_->resume();
+        state_->flow_->resume();
     }
 
     inline bool SseSession::is_receive_paused() const noexcept {
-        return flow_ && flow_->is_paused();
+        return state_->flow_ && state_->flow_->is_paused();
     }
 
     inline std::optional<string> SseSession::last_event_id() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return last_event_id_;
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        return state_->last_event_id_;
     }
 
-    inline void SseSession::deliver_event(const SseEvent& event) {
+    inline void SseSession::State::deliver_event(const SseEvent& event) {
         if (cancelled_.load()) {
             return;
         }
 
-        // Update last event ID. Note: event.id is std::optional<string>, so
-        // we check has_value() and then inspect the inner string.
-        //
         // Delivering an event is also what proves a reconnect worked, so the
         // retry counter resets here and nowhere else. Resetting it from the
         // request completion callback was wrong: for a close-delimited stream
@@ -95,8 +129,16 @@ namespace megohttp {
         // schedule_reconnect had just incremented.
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (event.id.has_value() && !event.id->empty()) {
-                last_event_id_ = event.id;
+            if (event.id) {
+                // Absence preserves the previous ID; an explicit empty id:
+                // clears even a resume header supplied on the initial request.
+                if (event.id->empty()) {
+                    last_event_id_.reset();
+                    if (reconnect_policy_.send_last_event_id)
+                        request_.headers().remove("Last-Event-ID");
+                } else {
+                    last_event_id_ = event.id;
+                }
             }
             if (event.retry_ms.has_value()) {
                 event_retry_ = event.retry_ms;
@@ -119,7 +161,7 @@ namespace megohttp {
         }
     }
 
-    inline void SseSession::attempt_connection() {
+    inline void SseSession::State::attempt_connection() {
         if (cancelled_.load()) {
             return;
         }
@@ -135,9 +177,14 @@ namespace megohttp {
         // as the last event id the client saw, whatever the reason for the new
         // connection. Gating on the retry counter made the header disappear as
         // soon as that counter was reset by a delivered event.
-        Request req = request_;
+        CancelHandle current(std::make_shared<CancelState>(executor_));
+        Request req;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (cancelled_.load()) return;
+            reconnect_timer_.reset();
+            current_ = current;
+            req = request_;
             if (reconnect_policy_.send_last_event_id &&
                 last_event_id_ && !last_event_id_->empty()) {
                 req.headers().set("Last-Event-ID", *last_event_id_);
@@ -148,88 +195,94 @@ namespace megohttp {
         // HTTP-framing -> Content-Encoding -> SSE order, retained-byte replay
         // on pause, and deferred terminal completion. flow_ turns a
         // pause_receive() into real socket backpressure.
+        auto weak = weak_from_this();
         req.set_sse_callback(
-            [this](const SseEvent& event) {
-                deliver_event(event);
+            [weak](const SseEvent& event) {
+                if (auto self = weak.lock()) self->deliver_event(event);
                 return VoidResult{};
             },
             {},
             flow_);
 
         // Submit request through the injected submitter (no Client dependency).
-        submitter_(std::move(req), [this](Result<Response> result) {
-            if (cancelled_.load()) {
-                return;
-            }
-            if (!result) {
-                if (result.error().code() == ErrorCode::SseInvalidContentType) {
-                    terminate(result.error());
-                } else {
-                    schedule_reconnect(result.error());
-                }
-                return;
-            }
-
-            const Response& response = result.value();
-            const int status = response.head().status_code;
-
-            // Terminal statuses: the server has nothing more to send.
-            if (status == 204) {
-                terminate();
-                return;
-            }
-            if (status < 200 || status >= 300) {
-                const Error status_err{ErrorCode::HttpInvalidResponse, ErrorPhase::Receive,
-                                       format("SSE server returned status {}", status)};
-                // stop_on_http_error == false lets the caller treat a non-2xx
-                // answer as a transient failure worth retrying (a proxy 502, a
-                // 429 with no Retry-After). With the flag on -- the default --
-                // an HTTP error is an answer, and retrying it just repeats it.
-                if (!reconnect_policy_.stop_on_http_error) {
-                    schedule_reconnect(status_err);
-                } else {
-                    terminate(status_err);
-                }
-                return;
-            }
-
-            // Content-Type must be text/event-stream. Parameters (a charset,
-            // typically) are ignored: WHATWG fixes SSE to UTF-8, and servers do
-            // state it. Comparing the whole header value would reject the most
-            // common real-world response.
-            const auto ct = response.head().headers.get("content-type");
-            bool is_sse = false;
-            if (ct) {
-                const string_view v = *ct;
-                const size_t semi = v.find(';');
-                is_sse = detail::ascii_iequals(
-                    (semi == string_view::npos) ? v : v.substr(0, semi),
-                    "text/event-stream");
-            }
-            if (!is_sse) {
-                terminate(Error{ErrorCode::SseInvalidContentType, ErrorPhase::Receive,
-                                string("SSE server did not return text/event-stream")});
-                return;
-            }
-
-            // NOTE: the retry counter is NOT reset here. This callback runs
-            // from the Client's terminal path, which for a close-delimited SSE
-            // stream fires AFTER the body sink completed -- resetting here
-            // would erase the count that schedule_reconnect had just
-            // incremented, and the next attempt would send no Last-Event-ID.
-            // The reset belongs to deliver_event(), i.e. to actually receiving
-            // an event, which is what proves the reconnect worked.
-            if (!reconnect_policy_.auto_reconnect) {
-                terminate();
-            } else {
-                schedule_reconnect(Error{ErrorCode::ConnectionClosed,
-                                         ErrorPhase::Receive,
-                                         string("SSE stream ended")});
-            }
-        });
+        submitter_(std::move(req), [weak](Result<Response> result) {
+            if (auto self = weak.lock()) self->request_finished(std::move(result));
+        }, current);
     }
 
-    inline void SseSession::schedule_reconnect(const Error& err) {
+    inline void SseSession::State::request_finished(Result<Response> result) {
+        if (cancelled_.load()) {
+            return;
+        }
+        if (!result) {
+            if (result.error().code() == ErrorCode::SseInvalidContentType ||
+                result.error().code() == ErrorCode::Cancelled) {
+                terminate(result.error());
+            } else {
+                schedule_reconnect(result.error());
+            }
+            return;
+        }
+
+        const Response& response = result.value();
+        const int status = response.head().status_code;
+
+        // Terminal statuses: the server has nothing more to send.
+        if (status == 204) {
+            terminate();
+            return;
+        }
+        if (status < 200 || status >= 300) {
+            const Error status_err{ErrorCode::HttpInvalidResponse, ErrorPhase::Receive,
+                                   format("SSE server returned status {}", status)};
+            // stop_on_http_error == false lets the caller treat a non-2xx
+            // answer as a transient failure worth retrying (a proxy 502, a
+            // 429 with no Retry-After). With the flag on -- the default --
+            // an HTTP error is an answer, and retrying it just repeats it.
+            if (!reconnect_policy_.stop_on_http_error) {
+                schedule_reconnect(status_err);
+            } else {
+                terminate(status_err);
+            }
+            return;
+        }
+
+        // Content-Type must be text/event-stream. Parameters (a charset,
+        // typically) are ignored: WHATWG fixes SSE to UTF-8, and servers do
+        // state it. Comparing the whole header value would reject the most
+        // common real-world response.
+        const auto ct = response.head().headers.get("content-type");
+        bool is_sse = false;
+        if (ct) {
+            const string_view v = *ct;
+            const size_t semi = v.find(';');
+            is_sse = detail::ascii_iequals(
+                (semi == string_view::npos) ? v : v.substr(0, semi),
+                "text/event-stream");
+        }
+        if (!is_sse) {
+            terminate(Error{ErrorCode::SseInvalidContentType, ErrorPhase::Receive,
+                            string("SSE server did not return text/event-stream")});
+            return;
+        }
+
+        // NOTE: the retry counter is NOT reset here. This callback runs
+        // from the Client's terminal path, which for a close-delimited SSE
+        // stream fires AFTER the body sink completed -- resetting here
+        // would erase the count that schedule_reconnect had just
+        // incremented, and the next attempt would send no Last-Event-ID.
+        // The reset belongs to deliver_event(), i.e. to actually receiving
+        // an event, which is what proves the reconnect worked.
+        if (!reconnect_policy_.auto_reconnect) {
+            terminate();
+        } else {
+            schedule_reconnect(Error{ErrorCode::ConnectionClosed,
+                                     ErrorPhase::Receive,
+                                     string("SSE stream ended")});
+        }
+    }
+
+    inline void SseSession::State::schedule_reconnect(const Error& err) {
         if (cancelled_.load()) {
             return;
         }
@@ -276,15 +329,26 @@ namespace megohttp {
             return;
         }
 
-        auto self = shared_from_this();
-        executor_->schedule_after(delay, [this, self]() {
-            if (!cancelled_.load()) {
-                attempt_connection();
-            }
+        CancelHandle attempt;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cancelled_.load()) return;
+            attempt = current_;
+        }
+        auto timer = executor_->schedule_after(delay, [weak = weak_from_this()] {
+            if (auto self = weak.lock()) self->attempt_connection();
         });
+        // A cancellation or even the next attempt can win the race with
+        // schedule_after returning. Never overwrite a newer timer.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!cancelled_.load() && attempt.state() == current_.state())
+                reconnect_timer_ = std::move(timer);
+        }
+        if (timer) timer->cancel();
     }
 
-    inline void SseSession::terminate(const Error& err) {
+    inline void SseSession::State::terminate(const Error& err) {
         active_.store(false);
 
         ErrorCallback err_cb;
@@ -304,7 +368,7 @@ namespace megohttp {
         }
     }
 
-    inline void SseSession::terminate() {
+    inline void SseSession::State::terminate() {
         active_.store(false);
 
         CompleteCallback done_cb;

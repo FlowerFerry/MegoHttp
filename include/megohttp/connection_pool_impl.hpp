@@ -94,13 +94,26 @@ namespace megohttp {
         if (it != busy_per_key_.end()) {
             if (it->second > 0) --it->second;
             if (it->second == 0) busy_per_key_.erase(it);
+            --busy_total_;
         }
-        if (busy_total_ > 0) --busy_total_;
         serve_waiters();
     }
 
     inline void ConnectionPool::acquire(const PoolKey& key, AcquireCallback on_result) {
-        // 1. An idle connection for this exact key, still open.
+        acquire_for(key, nullptr, std::move(on_result));
+    }
+
+    inline void ConnectionPool::cancel_wait(const void* owner) {
+        if (!owner) return;
+        auto it = std::find_if(waiters_.begin(), waiters_.end(),
+                               [owner](const Waiter& w) { return w.owner == owner; });
+        if (it != waiters_.end()) waiters_.erase(it);
+    }
+
+    inline void ConnectionPool::acquire_for(const PoolKey& key, const void* owner,
+                                            AcquireCallback on_result) {
+        // A delayed timer must never allow a stale connection to be reused.
+        if (!idle_.empty()) sweep_idle(executor_->now());
         auto it = idle_.find(key);
         while (it != idle_.end() && !it->second.empty()) {
             PooledConnection conn = std::move(it->second.front());
@@ -114,10 +127,8 @@ namespace megohttp {
                 if (on_result) on_result(Result<PooledConnection>{std::move(conn)});
                 return;
             }
-            // Dead on arrival: close and free the slot it occupied.
+            // Removing an idle entry already freed its slot; no busy lease ended.
             if (conn.stream) conn.stream->async_close(nullptr);
-            release_slot(key);
-            // Continue looking for another idle connection for this key.
             it = idle_.find(key);
         }
 
@@ -140,7 +151,7 @@ namespace megohttp {
             }
             return;
         }
-        waiters_.push_back(Waiter{key, std::move(on_result)});
+        waiters_.push_back(Waiter{key, std::move(on_result), owner});
     }
 
     inline void ConnectionPool::serve_waiters() {
@@ -156,7 +167,8 @@ namespace megohttp {
                 PooledConnection conn = std::move(it->second.front());
                 it->second.pop_front();
                 if (it->second.empty()) idle_.erase(it);
-                if (conn.usable()) {
+                if (conn.usable() && (options_.idle_timeout <= Duration::zero() ||
+                    executor_->now() - conn.idle_since < options_.idle_timeout)) {
                     ++conn.generation;
                     ++busy_total_;
                     ++busy_per_key_[w.key];
@@ -199,20 +211,32 @@ namespace megohttp {
             return;
         }
 
-        conn.idle_since = std::chrono::steady_clock::now();
+        conn.idle_since = executor_->now();
         idle_[key].push_back(std::move(conn));
-        // The connection moves from busy to idle: decrement busy counters.
-        // It still occupies a slot against the limits (tracked by busy + idle).
-        auto it = busy_per_key_.find(key);
-        if (it != busy_per_key_.end()) {
-            if (it->second > 0) --it->second;
-            if (it->second == 0) busy_per_key_.erase(it);
-        }
-        if (busy_total_ > 0) --busy_total_;
-        serve_waiters();
+        release_slot(key);
+        arm_idle_timer();
+    }
+
+    inline void ConnectionPool::arm_idle_timer() {
+        if (idle_timer_ || idle_.empty() || options_.idle_timeout <= Duration::zero()) return;
+        auto oldest = (TimePoint::max)();
+        for (const auto& kv : idle_) oldest = (std::min)(oldest, kv.second.front().idle_since);
+        const auto elapsed = executor_->now() - oldest;
+        const auto delay = (std::max)(Duration::zero(), options_.idle_timeout - elapsed);
+        timer_token_ = std::make_shared<int>(0);
+        std::weak_ptr<int> token = timer_token_;
+        idle_timer_ = executor_->schedule_after(delay, [this, token] {
+            if (token.expired()) return;
+            auto keep_alive = weak_from_this().lock();
+            idle_timer_.reset();
+            sweep_idle(executor_->now());
+            arm_idle_timer();
+        });
     }
 
     inline void ConnectionPool::clear_idle() {
+        timer_token_.reset();
+        if (idle_timer_) { idle_timer_->cancel(); idle_timer_.reset(); }
         for (auto& kv : idle_) {
             for (auto& c : kv.second) {
                 if (c.stream) c.stream->async_close(nullptr);
@@ -232,13 +256,8 @@ namespace megohttp {
                     (now - c->idle_since) >= options_.idle_timeout;
                 if (too_old || !c->usable()) {
                     if (c->stream) c->stream->async_close(nullptr);
-                    const PoolKey closed_key = it->first;
                     c = dq.erase(c);
                     ++closed;
-                    // Free the slot this idle connection occupied.
-                    if (busy_per_key_[closed_key] > 0) --busy_per_key_[closed_key];
-                    if (busy_per_key_[closed_key] == 0) busy_per_key_.erase(closed_key);
-                    if (busy_total_ > 0) --busy_total_;
                 } else {
                     ++c;
                 }

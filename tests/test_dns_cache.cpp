@@ -9,6 +9,39 @@
 
 #include <megohttp/dns_cache.hpp>
 
+#if MEGOHTTP_HAS_DOT || MEGOHTTP_HAS_DOH
+#include <deque>
+#include <future>
+#if MEGOHTTP_HAS_DOT
+#include <megohttp/resolver_dot.hpp>
+#endif
+#if MEGOHTTP_HAS_DOH
+#include <megohttp/resolver_doh.hpp>
+#endif
+
+namespace {
+class DnsTestLoop final : public megohttp::Executor {
+public:
+    void post(std::function<void()> f) override { jobs.push_back(std::move(f)); }
+    void step() {
+        REQUIRE_FALSE(jobs.empty());
+        auto f = std::move(jobs.front());
+        jobs.pop_front();
+        f();
+    }
+    void drain() {
+        while (!jobs.empty()) step();
+    }
+    std::shared_ptr<megohttp::Timer> schedule_after(megohttp::Duration,
+                                                   std::function<void()>) override { return {}; }
+    bool is_in_loop_thread() const noexcept override { return true; }
+    megohttp::TimePoint now() const noexcept override { return megohttp::Clock::now(); }
+private:
+    std::deque<std::function<void()>> jobs;
+};
+} // namespace
+#endif
+
 #include <chrono>
 #include <thread>
 
@@ -224,3 +257,117 @@ TEST_CASE("DnsCache size counts only live entries", "[dns_cache][s5a]") {
     // The expired entry is no longer counted, even before any write evicts it.
     CHECK(cache.size() == 1);
 }
+
+#if MEGOHTTP_HAS_DOT
+TEST_CASE("DoT releases callback captures after failure or cancellation", "[dnsfix][dot]") {
+    auto loop = std::make_shared<DnsTestLoop>();
+    DotOptions opts;
+    opts.server_name = "dns.test";
+    auto dot = std::make_shared<DotResolver>(loop, opts);
+    auto token = std::make_shared<int>(1);
+    std::weak_ptr<int> weak = token;
+    int calls = 0;
+    auto h = dot->resolve("a.test", 80, [token, &calls](auto) { ++calls; });
+    token.reset();
+    SECTION("strict bootstrap fails") { loop->drain(); CHECK(calls == 1); }
+    SECTION("cancel before dispatch") { h.cancel(); loop->drain(); CHECK(calls == 0); }
+    dot.reset();
+    CHECK(weak.expired());
+}
+
+#if defined(MGHTTP_INTERNAL_TESTING) && MGHTTP_INTERNAL_TESTING
+namespace megohttp {
+struct DotResolverTestPeer {
+    // Park bootstrap so the real pending query can receive an offline wire reply.
+    static void park(DotResolver& dot) { dot.bootstrap_pending_ = true; }
+    static void reply(DotResolver& dot, bool nx) {
+        REQUIRE(dot.pending_.size() == 1);
+        auto q = dot.pending_.begin()->second;
+        auto packet = dns::build_query(q->id, to_view(q->host), q->qtype).value();
+        packet[2] = 0x81;
+        packet[3] = nx ? 0x83 : 0x80;
+        packet[9] = 1; // One authority SOA with TTL and MINIMUM of 60s.
+        packet.insert(packet.end(), {0xc0, 12, 0, 6, 0, 1, 0, 0, 0, 60, 0, 22,
+                                     0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3,
+                                     0, 0, 0, 4, 0, 0, 0, 60});
+        dot.dispatch_answer(0, packet);
+    }
+};
+} // namespace megohttp
+
+TEST_CASE("DoT honors cache settings and replays negative errors", "[dot][dnsfix]") {
+    auto loop = std::make_shared<DnsTestLoop>();
+    DotOptions opts;
+    opts.server_name = "dns.test";
+    opts.use_system_bootstrap = true;
+    bool nx = true;
+    SECTION("NXDOMAIN") {}
+    SECTION("NODATA") { nx = false; }
+    SECTION("disabled cache") { opts.cache.enabled = false; }
+    SECTION("disabled negative cache") { opts.cache.negative_enabled = false; }
+    SECTION("strict NXDOMAIN") { opts.accept_no_data = false; }
+    SECTION("strict NODATA") { opts.accept_no_data = false; nx = false; }
+    auto dot = std::make_shared<DotResolver>(loop, opts);
+    DotResolverTestPeer::park(*dot);
+    int calls = 0;
+    auto cb = [&](Result<AddressList> r) {
+        ++calls;
+        CHECK_FALSE(r);
+        if (!r) CHECK(r.error().code() == (nx ? ErrorCode::DnsNameNotFound : ErrorCode::DnsNoData));
+    };
+    dot->resolve("a.test", 80, cb);
+    loop->drain();
+    DotResolverTestPeer::reply(*dot, nx);
+    REQUIRE(calls == 1);
+    dot->resolve("a.test", 80, cb);
+    loop->drain();
+    const bool cached = opts.cache.enabled && opts.cache.negative_enabled && opts.accept_no_data;
+    CHECK(calls == (cached ? 2 : 1));
+    if (!cached && calls == 1) DotResolverTestPeer::reply(*dot, nx);
+    CHECK(calls == 2);
+}
+#endif
+#endif
+
+#if MEGOHTTP_HAS_DOH
+TEST_CASE("DoH completion permits another lookup before returning", "[doh][dnsfix]") {
+    auto loop = std::make_shared<DnsTestLoop>();
+    DohOptions opts;
+    opts.endpoint_url = "https://dns.test/dns-query";
+    auto doh = std::make_shared<DohResolver>(loop, opts);
+    std::future<void> nested;
+    bool ready = false;
+    int calls = 0;
+    doh->resolve("a.test", 80, [&](auto) {
+        ++calls;
+        // A separate thread bounds the wait even if completion holds pending_mutex_.
+        nested = std::async(std::launch::async, [&] {
+            doh->resolve("b.test", 80, [&](auto) { ++calls; });
+        });
+        ready = nested.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    });
+    loop->step();
+    REQUIRE(nested.valid());
+    nested.get();
+    loop->drain();
+    CHECK(ready);
+    CHECK(calls == 2);
+}
+
+TEST_CASE("DoH destruction skips cancelled pending queries", "[doh][dnsfix]") {
+    auto loop = std::make_shared<DnsTestLoop>();
+    DohOptions opts;
+    opts.endpoint_url = "https://dns.test/dns-query";
+    auto doh = std::make_shared<DohResolver>(loop, opts);
+    int cancelled = 0, active = 0;
+    auto h = doh->resolve("a.test", 80, [&](auto) { ++cancelled; });
+    doh->resolve("b.test", 80, [&](auto r) {
+        if (!r && r.error().code() == ErrorCode::Cancelled) ++active;
+    });
+    h.cancel();
+    doh.reset();
+    loop->drain();
+    CHECK(cancelled == 0);
+    CHECK(active == 1);
+}
+#endif

@@ -317,6 +317,24 @@ TEST_CASE("307 refuses an unreplayable body instead of sending an empty one",
 // Relative Location resolution
 // ---------------------------------------------------------------------------
 
+TEST_CASE("Location merges path and query independently", "[redirect][attempt]") {
+    for (const auto& item : std::vector<std::pair<std::string, std::string>>{
+             {"?q=2", "/a/b?q=2"}, {"?", "/a/b?"}, {"../c", "/c"},
+             {"/next?url=https://site.test/", "/next?url=https://site.test/"},
+             {"./c#part", "/a/c"}, {"c", "/a/c"}, {"#part", "/a/b?old=1"},
+             {"../../c/..", "/"}, {"/a//b/./c/../", "/a//b/"}}) {
+        CAPTURE(item.first);
+        RedirectServer srv;
+        REQUIRE(srv.start({{302, item.first, ""}, {200, "", "ok"}}));
+        Client c(following());
+        auto result = c.request_sync(Request(Method::Get, to_s(url_on(srv.port(), "/a/b?old=1"))));
+        CHECK(result);
+        const auto seen = srv.seen();
+        CHECK(seen.size() == 2);
+        if (seen.size() == 2) CHECK(seen[1].path == item.second);
+    }
+}
+
 TEST_CASE("relative Location resolves against the request URL", "[redirect]") {
     RedirectServer srv;
     REQUIRE(srv.start({{302, "/next", ""}, {200, "", "ok"}}));

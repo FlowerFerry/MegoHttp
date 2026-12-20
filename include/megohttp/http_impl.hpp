@@ -417,7 +417,7 @@ namespace megohttp {
                         auto r = cb_.on_body_data(data + i, take);
                         if (!r) return fail_from(r.error());
                         i += take;
-                        if (cb_.pause_requested()) {
+                        if (body_received_ != content_length_ && cb_.pause_requested()) {
                             // Stop consuming, but the rest of this buffer belongs
                             // to the same message and its view dies when feed()
                             // returns. Report it as leftover so the caller can

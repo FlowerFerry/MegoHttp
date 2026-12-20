@@ -219,12 +219,12 @@ std::shared_ptr<LoopTls> start_tls(PlainSocketStream& loop,
     auto tls = make_tls_stream(std::move(underlying), cfg);
     loop.post([tls, out] {
         tls->start([out](VoidResult r) {
-            out->called = true;
             out->ok = static_cast<bool>(r);
             if (!r) {
                 out->code = static_cast<int>(r.error().code());
                 out->phase = static_cast<int>(r.error().phase());
             }
+            out->called = true;
         });
     });
     return std::make_shared<LoopTls>(&loop, tls);
@@ -388,9 +388,9 @@ TEST_CASE("outer and inner layers report their own phase", "[tls][layering]") {
     auto outer = make_tls_stream(raw, make_config("localhost", "ca.pem"));
     outer->set_error_phase(ErrorPhase::ProxyTls, ErrorPhase::Receive);
     outer->start([&](VoidResult r) {
-        outer_hs.called = true;
         outer_hs.ok = static_cast<bool>(r);
         if (!r) outer_hs.phase = static_cast<int>(r.error().phase());
+        outer_hs.called = true;
     });
     REQUIRE(wait_until([&] { return outer_hs.called.load(); }));
     REQUIRE(!outer_hs.ok.load());
@@ -574,8 +574,8 @@ TEST_CASE("a second outstanding read is rejected, not queued", "[tls][cancel]") 
     std::atomic<int> second_code{0};
     tls->async_read_some([](Result<string_view>) {});   // stays outstanding
     tls->async_read_some([&](Result<string_view> r) {
-        second_called = true;
         if (!r) second_code = static_cast<int>(r.error().code());
+        second_called = true;
     });
     REQUIRE(wait_until([&] { return second_called.load(); }));
     CHECK(static_cast<ErrorCode>(second_code.load()) == ErrorCode::InvalidArgument);
@@ -602,8 +602,8 @@ TEST_CASE("write on a closed stream is rejected", "[tls][cancel]") {
     std::atomic<int> write_code{0};
     tls->async_write(reinterpret_cast<const uint8_t*>("x"), 1,
         [&](Result<size_t> r) {
-            write_called = true;
             if (!r) write_code = static_cast<int>(r.error().code());
+            write_called = true;
         });
     // The call is marshalled onto the loop, so the rejection is observed
     // asynchronously here; the synchronous contract is covered directly in
