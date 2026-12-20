@@ -97,6 +97,15 @@ namespace megohttp {
                     return CancelHandle(cancel);
                 }
 
+                // Join queued work even if a slot just opened: completion callbacks
+                // may re-enter resolve() before drain_queue() runs.
+                for (auto& queued : queue_) {
+                    if (queued.key == key) {
+                        queued.waiters.push_back(std::move(w));
+                        return CancelHandle(cancel);
+                    }
+                }
+
                 // 3. Concurrency cap: queue when the upstream is saturated.
                 if (options_.max_in_flight != 0 && in_flight_.size() >= options_.max_in_flight) {
                     Queued q;

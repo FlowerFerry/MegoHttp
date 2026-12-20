@@ -56,6 +56,7 @@ namespace asio_backend {
         // and (internal mode) stop + join the driver thread. Idempotent.
         void shutdown();
 
+        const asio::strand<asio::io_context::executor_type>& strand() const noexcept { return strand_; }
         asio::io_context* context() const noexcept { return &ioc_; }
 
         // Public so std::make_shared can reach it; the ownership contract lives

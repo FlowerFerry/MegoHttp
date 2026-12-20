@@ -478,6 +478,41 @@ TEST_CASE("a throwing completion callback does not escape the error path",
 // must not drop the rest of that read: the CRLF that follows the paused chunk
 // and every chunk behind it live in the same buffer, and the buffer dies when
 // feed() returns. This is the case the two-write test above cannot reach.
+TEST_CASE("pausing the last Content-Length block defers completion without a read",
+          "[streaming][network][backpressure]") {
+    ScriptedServer srv;
+    REQUIRE(srv.start());
+    ScriptedServer::Response resp;
+    resp.head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
+    resp.body = "hello";
+    resp.split_body = false;
+    srv.set_response(resp);
+    ClientOptions opts;
+    opts.total_timeout = std::chrono::seconds(5);
+    Client c(opts);
+    Request req(Method::Get, to_owning(url_for(srv.port())));
+    auto flow = std::make_shared<Request::BodySinkFlow>();
+    std::string collected;
+    std::atomic<int> completed{0};
+    req.set_body_sink([&](string_view chunk) {
+        collected.append(chunk.data(), chunk.size());
+        return collected.size() < 5;
+    }, [&](VoidResult) { ++completed; }, flow);
+    std::atomic<bool> deferred{false};
+    std::thread resumer([&] {
+        for (int i = 0; i < 400 && !flow->is_paused(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        deferred = flow->is_paused() && completed.load() == 0;
+        flow->resume();
+    });
+    auto r = c.request_sync(req);
+    resumer.join();
+    REQUIRE(r);
+    CHECK(deferred.load());
+    CHECK(completed.load() == 1);
+    CHECK(collected == "hello");
+}
+
 TEST_CASE("a pause mid-read keeps the rest of the same buffer",
           "[streaming][network][backpressure]") {
     ScriptedServer srv;

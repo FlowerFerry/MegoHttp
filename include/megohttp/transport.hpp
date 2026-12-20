@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#include <unordered_map>
 
 #if MGHTTP_BACKEND_LIBUV
 #   include <uv.h>
@@ -221,11 +222,169 @@ namespace megohttp {
         FamilyPreference preference{FamilyPreference::Unspecified};
     };
 
-    void connect_race(
-        std::shared_ptr<Executor> executor,
-        AddressList addresses,
-        const ConnectOptions& options,
-        std::function<void(Result<std::shared_ptr<AsyncByteStream>>)> on_done);
+    namespace detail {
+        // Prefer one family but INTERLEAVE the two: that interleaving is what lets
+        // a working IPv4 attempt overtake a broken IPv6 one.
+        inline AddressList interleave_by_family(AddressList in,
+                                                ConnectOptions::FamilyPreference pref) {
+            if (in.size() < 2) return in;
+            std::vector<ResolvedAddress> v4, v6;
+            for (auto& a : in) {
+                if (a.family == ResolvedAddress::Family::IPv6) v6.push_back(std::move(a));
+                else v4.push_back(std::move(a));
+            }
+            const bool v6_first =
+                (pref == ConnectOptions::FamilyPreference::PreferIPv6) ||
+                (pref == ConnectOptions::FamilyPreference::Unspecified && !v6.empty());
+
+            AddressList out;
+            out.reserve(v4.size() + v6.size());
+            size_t i = 0, j = 0;
+            while (i < v6.size() || j < v4.size()) {
+                if (v6_first) {
+                    if (i < v6.size()) out.push_back(std::move(v6[i++]));
+                    if (j < v4.size()) out.push_back(std::move(v4[j++]));
+                } else {
+                    if (j < v4.size()) out.push_back(std::move(v4[j++]));
+                    if (i < v6.size()) out.push_back(std::move(v6[i++]));
+                }
+            }
+            return out;
+        }
+
+
+        // All transitions run on the executor. One owner covers both scheduled
+        // starts and active TCP connects, so cancelling cannot leave a delayed
+        // attempt behind or wait for an OS connect timeout.
+        class ConnectRace : public std::enable_shared_from_this<ConnectRace> {
+        public:
+            using Stream = std::shared_ptr<AsyncByteStream>;
+            using Completion = std::function<void(Result<Stream>)>;
+
+            ConnectRace(std::shared_ptr<Executor> executor, AddressList addresses,
+                        ConnectOptions options, Completion done)
+                : executor_(std::move(executor))
+                , addresses_(interleave_by_family(std::move(addresses), options.preference))
+                , options_(options), done_(std::move(done)) {}
+
+            void start() {
+                executor_->post([self = shared_from_this()] {
+                    if (self->finished_) return;
+                    // The public connect_race caller need not retain a handle.
+                    self->hold_ = self;
+                    if (self->options_.connect_timeout > Duration::zero()) {
+                        self->deadline_ = self->executor_->schedule_after(
+                            self->options_.connect_timeout, [weak = self->weak_from_this()] {
+                                if (auto s = weak.lock())
+                                    s->finish(Error{ErrorCode::ConnectTimeout, ErrorPhase::TcpConnect,
+                                                    string("connection race timed out")});
+                            });
+                    }
+                    self->pump();
+                });
+            }
+
+            // RequestState already owns terminal notification on cancellation.
+            void cancel() {
+                if (finished_) return;
+                done_ = nullptr;
+                finish(Error{ErrorCode::Cancelled, ErrorPhase::TcpConnect, string("connect cancelled")});
+            }
+
+        private:
+            void pump() {
+                const auto cap = options_.max_concurrent_attempts;
+                while (!finished_ && cursor_ < addresses_.size() && (!cap || pending_ < cap)) {
+                    const auto index = cursor_++;
+                    ++pending_;
+                    auto run = [weak = weak_from_this(), index] {
+                        if (auto s = weak.lock()) s->connect_one(index);
+                    };
+                    const auto delay = options_.attempt_delay * static_cast<int64_t>(index);
+                    if (delay == Duration::zero()) {
+                        executor_->post(std::move(run));
+                    } else {
+                        auto timer = executor_->schedule_after(delay, run);
+                        if (timer) delayed_.push_back(std::move(timer));
+                        else executor_->post(std::move(run));
+                    }
+                }
+            }
+
+            void connect_one(size_t index) {
+                if (finished_) return;
+                auto stream = std::make_shared<TcpStream>(
+                    executor_, addresses_[index], options_.connect_timeout);
+                active_.emplace(index, stream);
+                stream->start([weak = weak_from_this(), index](VoidResult ready) {
+                    auto s = weak.lock();
+                    if (!s) return;
+                    auto it = s->active_.find(index);
+                    if (it == s->active_.end()) return;
+                    auto connected = std::move(it->second);
+                    s->active_.erase(it);
+                    --s->pending_;
+                    if (s->finished_) {
+                        // Already-started competitors may complete after the winner.
+                        if (ready) connected->async_close(nullptr);
+                        if (s->active_.empty()) s->retire();
+                    } else if (ready) {
+                        s->finish(std::move(connected));
+                    } else if (!s->pending_ && s->cursor_ == s->addresses_.size()) {
+                        s->finish(ready.error());
+                    } else {
+                        s->pump();
+                    }
+                });
+            }
+
+            void retire() {
+                if (deadline_) deadline_->cancel();
+                auto pending = std::move(active_);
+                for (auto& entry : pending) entry.second->async_close(nullptr);
+                hold_.reset();
+            }
+
+            void finish(Result<Stream> result) {
+                // The original deadline also bounds any outstanding losers.
+                if (finished_) {
+                    retire();
+                    return;
+                }
+                finished_ = true;
+                for (auto& timer : delayed_) timer->cancel();
+                delayed_.clear();
+                // Cancellation and timeout close even half-open sockets now.
+                // On success let existing connects report, then close each loser.
+                if (!result || active_.empty()) retire();
+                auto cb = std::move(done_);
+                if (cb) cb(std::move(result));
+            }
+
+            std::shared_ptr<Executor> executor_;
+            AddressList addresses_;
+            ConnectOptions options_;
+            Completion done_;
+            std::shared_ptr<ConnectRace> hold_;
+            std::shared_ptr<Timer> deadline_;
+            std::vector<std::shared_ptr<Timer>> delayed_;
+            std::unordered_map<size_t, Stream> active_;
+            size_t cursor_{0};
+            size_t pending_{0};
+            bool finished_{false};
+        };
+    } // namespace detail
+
+    inline void connect_race(std::shared_ptr<Executor> executor, AddressList addresses,
+                             const ConnectOptions& options, detail::ConnectRace::Completion on_done) {
+        if (addresses.empty()) {
+            if (on_done) on_done(Error{ErrorCode::ConnectFailed, ErrorPhase::TcpConnect,
+                                       string("no address to connect to")});
+            return;
+        }
+        std::make_shared<detail::ConnectRace>(std::move(executor), std::move(addresses),
+                                              options, std::move(on_done))->start();
+    }
 
 } // namespace megohttp
 

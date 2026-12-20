@@ -348,7 +348,14 @@ namespace megohttp {
             return CancelHandle{cancel};
         }
 
-        // Allocate query ID
+        auto q = std::make_shared<Query>();
+        q->host = host;
+        q->qport = port;
+        q->qtype = dnswire::RecordType::A;
+        q->cb = std::move(cb);
+        q->cancel = cancel;
+
+        // Reserve the ID atomically, but never deliver a callback under the lock.
         uint16_t qid = 0;
         {
             std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -358,46 +365,24 @@ namespace megohttp {
                 if (next_id_ == 0) next_id_ = 1;
             } while (pending_.find(qid) != pending_.end() && next_id_ != start);
 
-            if (pending_.find(qid) != pending_.end()) {
-                // All IDs in use
-                cb(Error{ErrorCode::DnsResolveFailed, ErrorPhase::Resolve,
-                       string("DoH query ID space exhausted")});
-                return CancelHandle{cancel};
+            if (pending_.find(qid) == pending_.end()) {
+                q->id = qid;
+                pending_.emplace(qid, q);
+            } else {
+                qid = 0;
             }
         }
-
-        auto q = std::make_shared<Query>();
-        q->id = qid;
-        q->host = host;
-        q->qport = port;
-        // Resolver interface carries no query type, so an A lookup is issued.
-        // AAAA can be reached by constructing the resolver with a different
-        // policy once the interface grows a record-type parameter.
-        q->qtype = dnswire::RecordType::A;
-        q->cb = cb;
-        q->cancel = cancel;
-
-        // Build DNS query payload
-        auto msg = dnswire::build_query(qid, string_view(host.c_str(), host.size()),
-                                         q->qtype);
-        if (!msg) {
-            cb(Error{ErrorCode::DnsInvalidMessage, ErrorPhase::Resolve,
-                   msg.error().message()});
+        if (qid == 0) {
+            if (q->cb) q->cb(Error{ErrorCode::DnsResolveFailed, ErrorPhase::Resolve,
+                                    string("DoH query ID space exhausted")});
             return CancelHandle{cancel};
-        }
-
-        // Store pending
-        {
-            std::lock_guard<std::mutex> lk(pending_mutex_);
-            pending_[qid] = q;
         }
 
         // Build and send HTTP request
         auto req_result = build_request(*q);
         if (!req_result) {
-            std::lock_guard<std::mutex> lk(pending_mutex_);
-            pending_.erase(qid);
-            cb(req_result.error());
+            on_http_complete(q, Error{ErrorCode::DnsInvalidMessage, ErrorPhase::Resolve,
+                                      req_result.error().message()});
             return CancelHandle{cancel};
         }
 
@@ -418,9 +403,7 @@ namespace megohttp {
         } else {
             auto enc = encode_get_url(options_.endpoint_url, body);
             if (!enc) {
-                std::lock_guard<std::mutex> lk(pending_mutex_);
-                pending_.erase(qid);
-                cb(enc.error());
+                on_http_complete(q, enc.error());
                 return CancelHandle{cancel};
             }
             url = enc.value();
@@ -474,16 +457,16 @@ namespace megohttp {
 
     inline void DohResolver::on_http_complete(std::shared_ptr<Query> q,
                                                  Result<Response> r) {
-        // Check cancel
-        if (q->cancel->is_cancelled()) {
+        // Claim completion once; parsing and user code run outside the mutex.
+        {
             std::lock_guard<std::mutex> lk(pending_mutex_);
-            pending_.erase(q->id);
-            return;
+            auto it = pending_.find(q->id);
+            if (it == pending_.end() || it->second != q) return;
+            pending_.erase(it);
         }
+        if (q->cancel->is_cancelled()) return;
 
         if (!r) {
-            std::lock_guard<std::mutex> lk(pending_mutex_);
-            pending_.erase(q->id);
             if (q->cb) q->cb(r.error());
             return;
         }
@@ -493,8 +476,6 @@ namespace megohttp {
 
         // Check HTTP status
         if (status != 200) {
-            std::lock_guard<std::mutex> lk(pending_mutex_);
-            pending_.erase(q->id);
             if (q->cb) {
                 q->cb(Error{ErrorCode::DnsResolveFailed, ErrorPhase::Resolve,
                             string("DoH endpoint returned a non-200 status")});
@@ -505,8 +486,6 @@ namespace megohttp {
         // Check Content-Type
         auto ct = resp.head().headers.get("content-type");
         if (!ct || ct.value() != "application/dns-message") {
-            std::lock_guard<std::mutex> lk(pending_mutex_);
-            pending_.erase(q->id);
             if (q->cb) {
                 q->cb(Error{ErrorCode::DnsInvalidMessage, ErrorPhase::Resolve,
                             string("DoH invalid Content-Type")});
@@ -566,16 +545,7 @@ namespace megohttp {
             }
         }
 
-        std::lock_guard<std::mutex> lk(pending_mutex_);
-        pending_.erase(q->id);
-
-        if (q->cb) {
-            if (result) {
-                q->cb(result.value());
-            } else {
-                q->cb(result.error());
-            }
-        }
+        if (q->cb && !q->cancel->is_cancelled()) q->cb(std::move(result));
     }
 
     inline Result<AddressList>
@@ -652,13 +622,16 @@ namespace megohttp {
     }
 
     inline void DohResolver::fail_all_pending(const Error& e) {
-        std::lock_guard<std::mutex> lk(pending_mutex_);
-        for (auto& [id, q] : pending_) {
-            if (q && q->cb) {
+        decltype(pending_) pending;
+        {
+            std::lock_guard<std::mutex> lk(pending_mutex_);
+            pending.swap(pending_);
+        }
+        for (auto& [id, q] : pending) {
+            if (q && q->cb && !q->cancel->is_cancelled()) {
                 q->cb(e);
             }
         }
-        pending_.clear();
     }
 
 } // namespace megohttp

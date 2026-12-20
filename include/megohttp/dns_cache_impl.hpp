@@ -29,6 +29,14 @@ namespace megohttp {
 
     inline std::optional<AddressList>
     DnsCache::get(const string& host, uint16_t port, uint16_t qtype) {
+        auto hit = get_result(host, port, qtype);
+        if (!hit) return std::nullopt;
+        if (!*hit) return AddressList{};
+        return std::move(hit->value());
+    }
+
+    inline std::optional<Result<AddressList>>
+    DnsCache::get_result(const string& host, uint16_t port, uint16_t qtype) {
         if (!options_.enabled) return std::nullopt;
 
         const std::string k = key(host, port, qtype);
@@ -43,9 +51,9 @@ namespace megohttp {
             return std::nullopt;
         }
 
-        // A negative entry is a definitive "no records of this type", which
-        // callers see as an empty list -- not an error.
-        if (it->second.negative) return AddressList{};
+        // Only resolvers that supplied a negative error receive it here.
+        // Plain put_negative() stores an empty list for legacy callers.
+        if (it->second.negative_error) return *it->second.negative_error;
 
         AddressList answers = it->second.answers;
         for (auto& a : answers) a.port = port;
@@ -70,12 +78,18 @@ namespace megohttp {
         Entry& e = entries_[k];
         e.answers = answers;
         e.expires = Clock::now() + ttl;
-        e.negative = false;
+        e.negative_error.reset();
         touch_locked(k);
     }
 
     inline void DnsCache::put_negative(const string& host, uint16_t port,
                                         uint16_t qtype, uint32_t neg_ttl) {
+        put_negative_error(host, port, qtype, neg_ttl, std::nullopt);
+    }
+
+    inline void DnsCache::put_negative_error(const string& host, uint16_t port,
+                                              uint16_t qtype, uint32_t neg_ttl,
+                                              std::optional<Error> error) {
         if (!options_.enabled || !options_.negative_enabled) return;
         if (neg_ttl == 0) return;
 
@@ -88,7 +102,7 @@ namespace megohttp {
         Entry& e = entries_[k];
         e.answers.clear();
         e.expires = Clock::now() + ttl;
-        e.negative = true;
+        e.negative_error = std::move(error);
         touch_locked(k);
     }
 

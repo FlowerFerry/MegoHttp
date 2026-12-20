@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <vector>
+#include <unordered_map>
 
 namespace megohttp {
 
@@ -265,6 +266,8 @@ namespace megohttp {
             std::shared_ptr<Timer> total_timer;
             std::shared_ptr<Timer> dns_timer;
             CancelHandle dns_cancel;
+            std::shared_ptr<ConnectRace> connecting;
+            uint64_t attempt_generation{0};
 
             // ONE connection-stage deadline covering DNS, TCP, proxy TLS,
             // CONNECT and the target TLS handshake (S5.8-01). Armed once per
@@ -350,11 +353,34 @@ namespace megohttp {
             // connection exactly as before Phase 5.
             std::shared_ptr<ConnectionPool> pool;
             PoolKey pool_key;
-            // Set while this request holds a pooled connection, so finish() can
-            // return it exactly once. Null means "not from the pool" (either
-            // pool disabled, or the request never got that far).
-            std::shared_ptr<AsyncByteStream> pooled_stream;
+            // A reservation exists before DNS and is independent of the stream.
+            bool pool_reserved{false};
             bool pooled_clean{false};
+
+            void release_attempt(bool reuse) {
+                // Invalidate callbacks already queued by a previous attempt,
+                // including the interval before the next retry starts.
+                ++attempt_generation;
+                if (connect_stage_timer) { connect_stage_timer->cancel(); connect_stage_timer.reset(); }
+                if (dns_timer) { dns_timer->cancel(); dns_timer.reset(); }
+                dns_cancel.cancel();
+                dns_cancel = {};
+                if (connecting) { connecting->cancel(); connecting.reset(); }
+                if (pool_reserved) {
+                    pool_reserved = false;
+                    PooledConnection pc;
+                    pc.key = pool_key;
+                    pc.stream = std::move(stream);
+                    pool->put(std::move(pc), reuse && pooled_clean);
+                } else {
+                    if (pool) pool->cancel_wait(this);
+                    if (stream) stream->async_close(nullptr);
+                    stream.reset();
+                }
+                tls_stream.reset();
+                proxy_tls_stream.reset();
+                pooled_clean = false;
+            }
 
             // Proxy routing (S5.4). `proxy` is the decision resolved once in
             // begin() for this hop: an empty ProxyConfig means "connect directly".
@@ -407,39 +433,28 @@ namespace megohttp {
             // finish), false when the policy declined.
             std::function<bool(Error)> on_retry;
 
-            // Weak hook into the current Exchange's sink notification. Set when
-            // an Exchange is created, used by finish() for the terminal paths
-            // that bypass Exchange::fail(). See finish() for why.
-            std::function<void(const Error&)> sink_fail_notifier;
-
             // Fires the terminal callback exactly once.
             void finish(Result<Response> result) {
                 if (finished.exchange(true)) return;
-                // Streaming sinks are promised on_error exactly once on failure,
-                // cancellation and timeout included (multipart_sink.hpp). A
-                // cancel or a total timeout reaches finish() directly, without
-                // going through Exchange::fail(), so without this hook the
-                // multipart sink and the BodySink completion callback would
-                // never hear about it. The hook is weak, and both notify paths
-                // are idempotent, so the Exchange's own fail() path firing first
-                // is harmless.
-                if (!result && sink_fail_notifier) {
-                    auto notify = std::move(sink_fail_notifier);
-                    sink_fail_notifier = nullptr;
-                    try {
-                        notify(result.error());
-                    } catch (...) {
+                // Sinks belong to the logical request, even if the head callback
+                // failed before an Exchange selected a consumer. Retries and
+                // redirects never enter finish() until the final attempt.
+                try {
+                    if (auto& cb = request.body_sink_complete(); cb && *cb) {
+                        (*cb)(result ? VoidResult{} : VoidResult{result.error()});
+                    } else if (auto& sink = request.multipart_sink()) {
+                        if (result) sink->on_complete();
+                        else sink->on_error(result.error());
                     }
+                } catch (...) {
+                    // A throwing sink must not suppress the request callback.
                 }
                 if (on_terminal_cleanup) {
                     auto cleanup = std::move(on_terminal_cleanup);
                     cleanup();
                 }
                 if (total_timer) total_timer->cancel();
-                if (dns_timer) dns_timer->cancel();
-                if (connect_stage_timer) { connect_stage_timer->cancel(); connect_stage_timer.reset(); }
                 if (retry_timer) { retry_timer->cancel(); retry_timer.reset(); }
-                dns_cancel.cancel();   // stop a late DNS answer from firing the callback
 
                 // Return the connection to the pool (or close it) BEFORE the user
                 // callback runs, so a callback that immediately submits another
@@ -447,35 +462,7 @@ namespace megohttp {
                 // when the response framing completed AND the server did not ask
                 // to close: task book 8.1 forbids pooling anything else, and
                 // S2.1-03 forbids pooling a connection whose framing broke.
-                if (pooled_stream && pool) {
-                    PooledConnection pc;
-                    pc.stream = std::move(pooled_stream);
-                    pc.key = pool_key;
-                    pooled_stream.reset();
-                    pool->put(std::move(pc), pooled_clean);
-                    // Ownership of the connection moved to the pool: drop the
-                    // state's alias so a later reset cannot close a live lease.
-                    stream.reset();
-                    tls_stream.reset();
-                } else if (pooled_stream) {
-                    // Pool went away (Client shutting down): close it ourselves.
-                    pooled_stream->async_close(nullptr);
-                    pooled_stream.reset();
-                    stream.reset();
-                    tls_stream.reset();
-                } else if (stream) {
-                    // No pool: this request owns the transport. Cancellation,
-                    // timeout and failure all terminate through finish(), which
-                    // never goes through Exchange::fail(); without this close the
-                    // socket (and a proxy CONNECT tunnel under it) stays open
-                    // until every outstanding read callback lets the Exchange
-                    // die -- an idle tunnel read never completes, so the
-                    // connection leaked until Client::shutdown() (task book 9.3:
-                    // "cancel or close must terminate the whole chain").
-                    stream->async_close(nullptr);
-                    stream.reset();
-                    tls_stream.reset();
-                }
+                release_attempt(static_cast<bool>(result));
 
                 auto cb = std::move(on_complete);
                 auto retired = std::move(on_retired);
@@ -522,7 +509,9 @@ namespace megohttp {
                 // Retry decision comes BEFORE the terminal callback. The hook
                 // returns true when it started a retry, in which case this request
                 // stays alive and must NOT finish now.
-                if (on_retry && on_retry(Error{code, p, msg})) {
+                // Only on_complete may retry by status. A failed response
+                // (including a throwing callback) is not a completed 503.
+                if (!response_started && on_retry && on_retry(Error{code, p, msg})) {
                     return;
                 }
                 finish(Result<Response>(Error{code, p, std::move(msg)}));
@@ -655,16 +644,6 @@ namespace megohttp {
 
             void set_parser(std::unique_ptr<ResponseParser> p) {
                 parser_ = std::move(p);
-            }
-
-            // Internal: deliver "this request failed" to whichever streaming
-            // sink is attached. Called from fail(), and from RequestState::finish
-            // through the weak hook so cancel/timeout do not skip it. Both
-            // notify_* helpers are idempotent (they move the sink out), so a
-            // double call is harmless.
-            void notify_failure_to_sinks(const Error& e) {
-                notify_sink_failed(e);
-                notify_multipart_failed(e);
             }
 
             // send_timeout is an IDLE timeout: every successful write
@@ -1042,9 +1021,8 @@ namespace megohttp {
             }
 
             VoidResult on_head(const ParsedResponse& head) override {
-                // Any head at all means the server accepted and answered this
-                // request. From here on a retry could duplicate its effect.
-                state_->response_started = true;
+                // Record framing before any consumer (including SSE 204/errors) returns.
+                head_connection_close_ = head.connection_close;
                 state_->last_status = head.status_code;
 
                 // Cookies (S5.5). Stored BEFORE the redirect branch below, so a
@@ -1226,7 +1204,7 @@ namespace megohttp {
                                 });
                             });
                         }
-                        return VoidResult{};
+                        return prepare_decoding(head);
                     }
                 }
 #endif
@@ -1257,7 +1235,6 @@ namespace megohttp {
                     }
                     mopt.limits.allow_continuous_stream = mopt.allow_continuous_stream;
 
-                    multipart_sink_ = ms;
                     multipart_bridge_ = std::make_shared<MultipartBridge>(ms);
                     multipart_parser_ = std::make_unique<MultipartResponseParser>(
                         *multipart_bridge_, to_view(boundary), mopt.limits);
@@ -1312,19 +1289,12 @@ namespace megohttp {
                                         return;
                                     }
                                 }
-                                if (self->deferred_complete_) {
-                                    self->deferred_complete_ = false;
-                                    auto fr = self->finish_complete_side();
-                                    if (!fr) self->fail(fr.error());
-                                } else {
-                                    self->read_more();
-                                }
+                                self->resume_delivery();
                             });
                         });
                     }
                 } else if (auto& bs = state_->request.body_sink()) {
                     body_sink_ = bs;
-                    body_sink_complete_ = state_->request.body_sink_complete();
                     // The caller still needs the status line, headers and framing
                     // facts; without this the streamed path returned a default
                     // Response and every one of those vanished.
@@ -1351,7 +1321,7 @@ namespace megohttp {
                                     auto keep = std::move(self->pause_hold_);
                                     self->sink_paused_ = false;
                                     self->rearm_recv_timer();
-                                    self->read_more();
+                                    self->resume_delivery();
                                 }
                             });
                         });
@@ -1360,11 +1330,15 @@ namespace megohttp {
                     buffer_sink_ = std::make_unique<BufferSink>(std::move(rh),
                                                          state_->options.max_response_body);
                 }
+                return prepare_decoding(head);
+            }
+
+            VoidResult prepare_decoding(const ParsedResponse& head) {
                 // Build the content-decoding chain from the header, in decode
                 // order. A response that carries Accept-Encoding-negotiated
                 // compression is decoded here so the sink and the buffered body
                 // both see plain bytes; the header itself is kept verbatim.
-                if (state_->request.decode_response_body()) {
+                if (head.framing != ParsedResponse::BodyFraming::None && state_->request.decode_response_body()) {
                     if (auto ce = head.headers.get("content-encoding")) {
                         auto encodings = parse_content_encoding_header(*ce);
                         if (!encodings.empty()) {
@@ -1384,10 +1358,6 @@ namespace megohttp {
                     }
                 }
 
-                // Framing fact needed later to decide whether this connection may
-                // be reused: Connection: close (or HTTP/1.0 without keep-alive)
-                // means the server will not carry a second exchange on it.
-                head_connection_close_ = head.connection_close;
                 return VoidResult{};
 
             }
@@ -1403,7 +1373,6 @@ namespace megohttp {
                     // deliver_decoded(), which is where delivery actually
                     // happens. Nothing below runs for this chunk.
                     auto r = decoder_->feed(data, size);
-                    if (!r) return r;
                     if (decoder_error_) {
                         // A downstream sink refused the decoded bytes; the
                         // decoder can only report that through its callback, so
@@ -1412,7 +1381,7 @@ namespace megohttp {
                         decoder_error_.reset();
                         return e;
                     }
-                    return VoidResult{};
+                    return r;
                 }
                 return deliver_decoded_checked(data, size);
             }
@@ -1427,6 +1396,7 @@ namespace megohttp {
                     decoder_error_ = r.error();
                     return false;
                 }
+                if (pause_requested()) decoder_->pause();
                 return true;
             }
 
@@ -1561,12 +1531,26 @@ namespace megohttp {
             // NEXT read, so a single feed() carrying several body segments kept
             // calling a sink that had already asked to wait.
             //
-            // A paused MULTIPART stream is deliberately NOT included. The
-            // multipart parser keeps its own buffer and reports its own
-            // progress, so rolling the HTTP parser back as well would hand the
-            // same bytes to the multipart parser twice. Its pause only gates the
-            // socket read (read_more / feed_and_continue).
-            bool pause_requested() const override { return sink_paused_; }
+            bool pause_requested() const override {
+                return sink_paused_ || (decoder_ && (sse_paused_ || multipart_paused_));
+            }
+
+            void resume_delivery() {
+                if (state_->finished.load() || complete_) return;
+                if (decoder_) {
+                    auto r = decoder_->resume();
+                    if (decoder_error_) { fail(*decoder_error_); return; }
+                    if (!r) { fail(r.error()); return; }
+                    if (pause_requested()) return;
+                }
+                if (deferred_complete_ || sse_deferred_complete_) {
+                    deferred_complete_ = sse_deferred_complete_ = false;
+                    auto r = on_complete();
+                    if (!r) fail(r.error());
+                } else {
+                    read_more();
+                }
+            }
 
             VoidResult on_trailers(const Headers& tr) override {
                 if (buffer_sink_) {
@@ -1590,12 +1574,16 @@ namespace megohttp {
                 // but successful.
                 if (decoder_) {
                     auto fr = decoder_->flush();
-                    if (!fr) return fr;
                     if (decoder_error_) {
                         auto e = std::move(*decoder_error_);
                         decoder_error_.reset();
                         return e;
                     }
+                    if (!fr) return fr;
+                }
+                if (sink_paused_) {
+                    deferred_complete_ = true;
+                    return VoidResult{};
                 }
 
                 // An SSE flow pause retains bytes (and possibly a complete
@@ -1676,7 +1664,7 @@ namespace megohttp {
                 // skips this block entirely. An extra `multipart_ok &&` guard was
                 // written and then removed -- it was unreachable, and a guard that
                 // cannot run is not a defence.
-                if (state_->pooled_stream) {
+                if (state_->pool_reserved) {
                     const bool framed_fully = parser_->leftover_offset() == 0;
                     state_->pooled_clean = framed_fully && !head_connection_close_;
                 }
@@ -1701,42 +1689,10 @@ namespace megohttp {
                     auto response = buffer_sink_->finish();
                     apply_encoding_facts(response);
                     state_->finish(std::move(response));
-                } else if (multipart_sink_) {
-                    // Both halves are settled: the HTTP message completed and the
-                    // multipart message saw its closing boundary (checked above).
-                    // Only now is the caller told the whole thing succeeded -- a
-                    // part ending says nothing about this.
-                    notify_multipart_complete();
-                    ResponseHead rh = head_ ? std::move(*head_) : ResponseHead{};
-                    Response out(std::move(rh), {});
-                    out.set_body_streamed();
-                    apply_encoding_facts(out);
-                    state_->finish(std::move(out));
-                } else if (body_sink_complete_) {
-                    // S3.2-02: Streaming mode complete. The caller gets the head
-                    // it was promised; the body went to its sink, so body_bytes()
-                    // stays empty and body_is_buffered() is false.
-                    //
-                    // A throwing completion callback must not unwind through the
-                    // parser/event loop. The body callback already has the same
-                    // protection; this one is the terminal notification, so a throw
-                    // here would skip the request's own finish() and strand the
-                    // caller. Swallow it and still deliver the response.
-                    auto complete = std::move(*body_sink_complete_);
-                    body_sink_complete_.reset();
-                    try {
-                        if (complete) complete(VoidResult{});
-                    } catch (...) {
-                        // Nothing useful to report: the request itself succeeded.
-                    }
-                    ResponseHead rh = head_ ? std::move(*head_) : ResponseHead{};
-                    Response out(std::move(rh), {});
-                    out.set_body_streamed();
-                    apply_encoding_facts(out);
-                    state_->finish(std::move(out));
                 } else {
                     ResponseHead rh = head_ ? std::move(*head_) : ResponseHead{};
                     Response out(std::move(rh), {});
+                    if (body_sink_ || multipart_parser_) out.set_body_streamed();
                     apply_encoding_facts(out);
                     state_->finish(std::move(out));
                 }
@@ -1785,14 +1741,8 @@ namespace megohttp {
                     }
                 }
 #endif
-                if (sse_deferred_complete_) {
-                    sse_deferred_complete_ = false;
-                    auto r = finish_complete_side();
-                    if (!r) fail(r.error());
-                    return;
-                }
                 rearm_recv_timer();
-                read_more();
+                resume_delivery();
             }
 
             // Feeds bytes to the parser and decides what happens next.
@@ -1895,6 +1845,9 @@ namespace megohttp {
                             return;
                         }
 
+                        // Even a partial status line or an interim response
+                        // rules out a no-response transport retry.
+                        self->state_->response_started = true;
                         self->state_->phase = detail::RequestPhase::Receive;
                         // Any non-empty read is progress: restart the
                         // receive idle interval.
@@ -1911,58 +1864,7 @@ namespace megohttp {
                 // A pending BodySource backpressure retry must not fire after the
                 // terminal result: it would call user code post-completion.
                 if (source_retry_timer_) { source_retry_timer_->cancel(); source_retry_timer_.reset(); }
-                // A streaming caller was promised exactly one completion
-                // notification. A cancel, timeout, EOF or parse error used to
-                // leave it waiting forever, because only the success path called
-                // it.
-                notify_sink_failed(e);
-                // Same promise for a multipart caller: on_error exactly once,
-                // and no part callback after it.
-                notify_multipart_failed(e);
                 state_->fail(e);
-            }
-
-            // Delivers the terminal success/failure to the MultipartSink.
-            // Exactly one of on_complete or on_error is delivered.
-            void notify_multipart_complete() {
-                if (!multipart_sink_) return;
-                auto sink = std::move(multipart_sink_);
-                multipart_parser_.reset();
-                multipart_bridge_.reset();
-                try {
-                    sink->on_complete();
-                } catch (...) {
-                    // Request is already terminal; nothing else to report.
-                }
-            }
-
-            void notify_multipart_failed(const Error& e) {
-                if (!multipart_sink_) return;
-                auto sink = std::move(multipart_sink_);
-                multipart_parser_.reset();
-                multipart_bridge_.reset();
-                try {
-                    sink->on_error(e);
-                } catch (...) {
-                }
-            }
-
-            // Delivers the streaming-mode terminal error, at most once.
-            //
-            // Guarded the same way as the success path: this runs inside a
-            // parser/executor handler, and an exception escaping from here would
-            // unwind through libuv/Asio. A user callback that throws must not
-            // take the event loop down with it -- the request is already
-            // terminal, so there is nothing left to report.
-            void notify_sink_failed(const Error& e) {
-                if (!body_sink_complete_) return;
-                auto cb = std::move(*body_sink_complete_);
-                body_sink_complete_.reset();
-                if (!cb) return;
-                try {
-                    cb(VoidResult{e});
-                } catch (...) {
-                }
             }
 
             std::shared_ptr<RequestState> state_;
@@ -1989,7 +1891,6 @@ namespace megohttp {
             std::unique_ptr<BufferSink> buffer_sink_;
             // Streaming mode: user-provided callbacks. Mutually exclusive with buffer_sink_.
             std::optional<Request::BodySink> body_sink_;
-            std::optional<Request::BodySinkComplete> body_sink_complete_;
             // Backpressure: set when the caller asked for flow control. Absent
             // means a `false` from the sink cannot be honoured (nothing could
             // ever resume it), so delivery continues as before.
@@ -2014,7 +1915,7 @@ namespace megohttp {
             // and body_sink_. When set, decoded body bytes go to the parser
             // instead of being buffered or delivered raw.
             // S6.1-01: SSE streaming parser. Mutually exclusive with
-            // buffer_sink_, body_sink_ and multipart_sink_.
+            // buffer_sink_, body_sink_ and multipart_parser_.
 #if MEGOHTTP_HAS_SSE
             std::unique_ptr<SseParser> sse_parser_;
             std::shared_ptr<SseParser::Callbacks> sse_bridge_;
@@ -2029,7 +1930,6 @@ namespace megohttp {
             bool sse_paused_{false};
             bool sse_deferred_complete_{false};
 
-            std::shared_ptr<MultipartSink> multipart_sink_;
             std::unique_ptr<MultipartResponseParser> multipart_parser_;
             std::shared_ptr<MultipartBridge> multipart_bridge_;
             // Cross-thread pause/resume for the multipart stream. When attached,
@@ -2260,110 +2160,49 @@ namespace megohttp {
         ~Impl() { shutdown(); }
 
         void shutdown() {
-            bool expected = false;
-            if (!stopped.compare_exchange_strong(expected, true)) return;
-
-            // Retire every in-flight request so its terminal callback fires.
             std::vector<std::shared_ptr<detail::RequestState>> live;
             {
                 std::lock_guard<std::mutex> lk(m_);
-                for (auto& w : in_flight_)
-                    if (auto sp = w.lock()) live.push_back(std::move(sp));
-                // Do NOT clear in_flight_ here.  Every retirement job calls
-                // finish() → retired() → maybe_notify_drained(), which scans
-                // in_flight_ to see if anything is still alive.  Clearing it
-                // prematurely would make a naturally-completing request see an
-                // empty list and fire the drained callback BEFORE the shutdown
-                // retirements above have actually run (the drained callback is
-                // the caller's promise that all request callbacks have fired).
+                if (stopped.exchange(true)) return;
+                for (auto& entry : in_flight_)
+                    if (auto sp = entry.second.lock()) live.push_back(std::move(sp));
+                retiring = !live.empty() || pool != nullptr;
             }
 
-            // Retire on the I/O thread, not on the caller's. finish() runs the
-            // user callback, touches the pool and closes the stream; every one of
-            // those belongs to the loop thread, and libuv handle operations are
-            // not thread safe.
-            //
-            // Ordering matters: when this Client owns the executor, stopping the
-            // loop is itself posted as the LAST retirement job. Stopping it here
-            // and now would abandon every retirement queued ahead of it, and a
-            // caller would never see the terminal callbacks shutdown() promises.
-            if (!live.empty()) {
-                std::shared_ptr<Executor> ex = executor;
-                // The retirement job below outlives this call: the caller is
-                // destroying the Client handle, and with a BORROWED executor
-                // nothing waits for the queue to drain (the bounded wait further
-                // down only runs when this Client owns the loop). Capturing a
-                // strong reference is what keeps `m_` / `in_flight_` / `retiring`
-                // valid until the last job has run. Capturing `this` was a
-                // heap-use-after-free -- ASan caught it in test_resolver_doh,
-                // where the internal DoH Client borrows the resolver's executor.
-                std::shared_ptr<Impl> self = weak_from_this().lock();
-                if (ex && self) {
-                    // A latch that fires after the LAST retirement has run, so a
-                    // shutdown that owns the loop can wait for those callbacks
-                    // before tearing the loop down. Without it, stopping the loop
-                    // here would abandon every retirement queued ahead of it.
-                    auto done = std::make_shared<std::promise<void>>();
-                    auto fut = done->get_future();
-                    // Count the retirement jobs.  While they are pending the
-                    // drained callback must not fire: a queued job still holds
-                    // its RequestState alive, so weak_ptr liveness alone cannot
-                    // tell "finished" from "not yet run".
-                    retiring.store(static_cast<int>(live.size()));
-                    for (size_t idx = 0; idx < live.size(); ++idx) {
-                        auto st = std::move(live[idx]);
-                        // Do NOT use "this is the last element of the vector":
-                        // post() is a queue, and the jobs may run in ANY order.
-                        // The last index could run first and then stop the
-                        // executor while other retirements are still queued, so
-                        // those requests would never get their terminal
-                        // callback. The counter reaching zero is the only honest
-                        // "all retirements have run" signal.
-                        ex->post([self, held = std::move(st), done]() mutable {
-                            held->finish(Error{ErrorCode::Cancelled, ErrorPhase::None,
-                                               string("client is shutting down")});
-                            // finish() ran the user callback and the retirement
-                            // notice; this job is done, so open the gate. The
-                            // strong reference must go before the liveness scan,
-                            // otherwise this very job keeps its state alive and
-                            // the request never looks retired.
-                            held.reset();
-                            if (self->retiring.fetch_sub(1) == 1) {
-                                // Truly last: every posted retirement has run.
-                                std::lock_guard<std::mutex> lk(self->m_);
-                                self->in_flight_.clear();
-                                done->set_value();
-                            }
-                            self->maybe_notify_drained();
-                        });
+            // Shut the pool down on the same executor as acquire, put and the
+            // idle sweep. Fail queued callers first so releasing a busy slot
+            // cannot start fresh network work in the middle of shutdown.
+            auto ex = executor;
+            auto self = weak_from_this().lock();
+            if (ex && (pool || !live.empty())) {
+                const bool stop_on_loop = owns_executor && ex->is_in_loop_thread();
+                auto done = std::make_shared<std::promise<void>>();
+                auto drained = done->get_future();
+                ex->post([self, pool = pool, live = std::move(live), done, stop_on_loop, ex]() mutable {
+                    if (pool) {
+                        pool->fail_waiters(ErrorCode::Cancelled, "client is shutting down");
+                        pool->clear_idle();
                     }
-                    if (owns_executor && !ex->is_in_loop_thread()) {
-                        // Bounded: a handler that blocks forever must not turn a
-                        // shutdown into a hang.
-                        (void)fut.wait_for(std::chrono::seconds(5));
-                    }
-                } else {
-                    // No executor to post to, or this Impl already lost its last
-                    // strong reference (shutdown() reached from ~Impl): retire
-                    // synchronously, exactly like the no-executor path below.
-                    for (auto& st : live) {
+                    for (auto& st : live)
                         st->finish(Error{ErrorCode::Cancelled, ErrorPhase::None,
                                          string("client is shutting down")});
+                    live.clear();
+                    if (self) {
+                        {
+                            std::lock_guard<std::mutex> lk(self->m_);
+                            self->retiring = false;
+                        }
+                        self->maybe_notify_drained();
                     }
-                    std::lock_guard<std::mutex> lk(m_);
-                    in_flight_.clear();
-                }
+                    done->set_value();
+                    if (stop_on_loop) detail::shutdown_executor(ex);
+                });
+                // Borrowed loops are driven by their owner. A shutdown inside
+                // a callback must let the current handler unwind first.
+                if (!owns_executor || stop_on_loop) return;
+                (void)drained.wait_for(std::chrono::seconds(5));
             }
-
-            // Retire pooled state: waiters get a terminal error, idle
-            // connections close. In-flight exchanges close their own connection
-            // when they finish.
-            if (pool) {
-                pool->fail_waiters(ErrorCode::Cancelled, "client is shutting down");
-                pool->clear_idle();
-            }
-
-            if (owns_executor) detail::shutdown_executor(executor);
+            if (owns_executor) detail::shutdown_executor(ex);
             maybe_notify_drained();
         }
 
@@ -2375,11 +2214,7 @@ namespace megohttp {
                 if (!drained_cb) drained_cb = std::move(on_drained);
             }
             if (was_stopped) {
-                // shutdown() already ran, so nothing below will call
-                // maybe_notify_drained() again. Without this the callback just
-                // stored stays in drained_cb forever and a caller waiting for it
-                // hangs. Everything is drained at this point (that is what stopped
-                // means), so the notification can be delivered straight away.
+                // A posted shutdown batch may still be pending.
                 maybe_notify_drained();
                 return;
             }
@@ -2467,7 +2302,16 @@ namespace megohttp {
                 if (stopped.load()) {
                     retired_here = true;
                 } else {
-                    in_flight_.push_back(st);
+                    st->on_retired = [owner = weak_from_this(), id = st.get()] {
+                        if (auto self = owner.lock()) {
+                            {
+                                std::lock_guard<std::mutex> guard(self->m_);
+                                self->in_flight_.erase(id);
+                            }
+                            self->maybe_notify_drained();
+                        }
+                    };
+                    in_flight_.emplace(st.get(), st);
                 }
             }
             if (retired_here) {
@@ -2489,14 +2333,9 @@ namespace megohttp {
                 }
                 return;
             }
-            st->on_retired = [this] { this->maybe_notify_drained(); };
-
             if (!executor || !resolver) {
-                st->self_hold.reset();
-                if (st->on_complete) {
-                    st->on_complete(Error{ErrorCode::NotImplemented, ErrorPhase::None,
-                                          string("no executor available for this backend")});
-                }
+                st->finish(Error{ErrorCode::NotImplemented, ErrorPhase::None,
+                                 string("no executor available for this backend")});
                 return;
             }
 
@@ -2508,9 +2347,9 @@ namespace megohttp {
             // NOT arm it again: a per-hop timeout would let a redirect chain or a
             // retry loop outlive the caller's deadline indefinitely. finish()
             // cancels it.
-            if (options.total_timeout != Duration::zero()) {
+            if (st->options.total_timeout != Duration::zero()) {
                 std::weak_ptr<detail::RequestState> weak = st;
-                st->total_timer = executor->schedule_after(options.total_timeout, [weak] {
+                st->total_timer = executor->schedule_after(st->options.total_timeout, [weak] {
                     auto s = weak.lock();
                     if (!s) return;
                     s->finish(Error{ErrorCode::TimeoutTotal, ErrorPhase::None,
@@ -2521,10 +2360,10 @@ namespace megohttp {
             // Cancellation is observed at the executor: the request is retired on
             // the loop thread, never from the cancelling caller's thread.
             std::weak_ptr<detail::RequestState> weak = st;
-            cancel_state->on_cancel([this, weak] {
+            cancel_state->on_cancel([weak] {
                 auto s = weak.lock();
                 if (!s) return;
-                executor->post([s] {
+                s->executor->post([s] {
                     s->finish(Error{ErrorCode::Cancelled, ErrorPhase::None,
                                     string("request cancelled")});
                 });
@@ -2626,9 +2465,7 @@ namespace megohttp {
 
                 next_req.set_url(to_view(canonical));
                 s->request = std::move(next_req);
-                s->pooled_clean = false;   // the 3xx body may not have been drained
-                s->stream.reset();
-                s->tls_stream.reset();
+                s->release_attempt(false); // the 3xx body may not have been drained
                 // A new hop is a new connection stage. The previous one was
                 // already disarmed when its exchange started, so re-arm it here
                 // or the next connect would be unbounded (S5.8-01).
@@ -2663,14 +2500,7 @@ namespace megohttp {
                 if (!delay) return false;   // policy declined: the caller finishes
 
                 ++s->attempts_done;
-                s->response_started = false;
-                s->body_delivered = false;
-                s->last_status = 0;
-                s->last_retry_after.reset();
-                s->pooled_clean = false;
-                s->stream.reset();
-                s->tls_stream.reset();
-                s->pooled_stream.reset();
+                s->release_attempt(false);
                 // Same reasoning as the redirect path: a retry reconnects, so it
                 // needs its own connection stage. total_timeout still spans the
                 // whole logical request (S5.3-02), which is what the cross-retry
@@ -2700,6 +2530,11 @@ namespace megohttp {
         static void begin(const std::shared_ptr<detail::RequestState>& st) {
             if (st->finished.load()) return;
 
+            // Each redirect and retry starts a new physical attempt.
+            st->response_started = false;
+            st->body_delivered = false;
+            st->last_status = 0;
+            st->last_retry_after.reset();
             st->phase = detail::RequestPhase::UrlParse;
             auto parsed = parse_url(st->request.url());
             if (!parsed) { st->finish(parsed.error()); return; }
@@ -2937,7 +2772,7 @@ namespace megohttp {
             //   - queued     -> the callback fires later (bounded by max_waiting)
             //   - error      -> surface it (pool exhausted / shutting down)
             if (st->pool) {
-                st->pool->acquire(st->pool_key,
+                st->pool->acquire_for(st->pool_key, st.get(),
                     [weak, head = std::move(head.value())](Result<PooledConnection> conn) mutable {
                         auto s = weak.lock();
                         if (!s || s->finished.load()) {
@@ -2951,6 +2786,7 @@ namespace megohttp {
                         if (!conn) {
                             if (conn.error().code() == ErrorCode::NotFound) {
                                 // Pool has capacity: open a new connection.
+                                s->pool_reserved = true;
                                 start_connect(s, std::move(head));
                             } else {
                                 s->fail(conn.error());
@@ -2966,10 +2802,10 @@ namespace megohttp {
                         // exchange (S5.8-01).
                         s->connect_stage_done = true;
                         s->stream = conn.value().stream;
-                        s->pooled_stream = conn.value().stream;
+                        s->pool_reserved = true;
                         s->pooled_clean = false;  // not clean until framing completes
                         s->phase = detail::RequestPhase::Connect;
-                        begin_proxy_stage(s, std::move(head));
+                        begin_exchange(s, std::move(head));
                     });
                 return;
             }
@@ -2996,9 +2832,9 @@ namespace megohttp {
             if (d == Duration::zero()) return;
             st->connect_stage_deadline = Clock::now() + d;
             std::weak_ptr<detail::RequestState> tw = st;
-            st->connect_stage_timer = st->executor->schedule_after(d, [tw] {
+            st->connect_stage_timer = st->executor->schedule_after(d, [tw, gen = st->attempt_generation] {
                 auto s = tw.lock();
-                if (!s || s->finished.load()) return;
+                if (!s || s->finished.load() || s->connect_stage_done || gen != s->attempt_generation) return;
                 s->connect_stage_timer.reset();
                 const ErrorPhase p = connect_stage_phase(s->phase);
                 s->finish(Error{ErrorCode::TimeoutConnect, p,
@@ -3094,9 +2930,9 @@ namespace megohttp {
             // budget. The final lookup's callback cancels it.
             if (st->options.dns_timeout != Duration::zero()) {
                 std::weak_ptr<detail::RequestState> tw = st;
-                st->dns_timer = st->executor->schedule_after(st->options.dns_timeout, [tw] {
+                st->dns_timer = st->executor->schedule_after(st->options.dns_timeout, [tw, gen = st->attempt_generation] {
                     auto s = tw.lock();
-                    if (!s || s->finished.load()) return;
+                    if (!s || s->finished.load() || !s->dns_timer || gen != s->attempt_generation) return;
                     s->dns_cancel.cancel();
                     s->finish(Error{ErrorCode::TimeoutResolve,
                                     s->phase == detail::RequestPhase::ProxyResolve
@@ -3126,10 +2962,10 @@ namespace megohttp {
         static void resolve_proxy_and_race(const std::shared_ptr<detail::RequestState>& st,
                                            const string& host, uint16_t port, string head) {
             std::weak_ptr<detail::RequestState> weak = st;
-            auto dns_handle = st->resolver->resolve(host, port, [weak, head = std::move(head)](
+            auto dns_handle = st->resolver->resolve(host, port, [weak, gen = st->attempt_generation, head = std::move(head)](
                                            Result<AddressList> resolved) mutable {
                 auto s = weak.lock();
-                if (!s || s->finished.load()) return;
+                if (!s || s->finished.load() || gen != s->attempt_generation) return;
                 if (s->dns_timer) { s->dns_timer->cancel(); s->dns_timer.reset(); }
 
                 if (!resolved) { s->fail(resolved.error()); return; }
@@ -3156,7 +2992,7 @@ namespace megohttp {
                 auto addresses = std::move(resolved.value());
 
                 std::weak_ptr<detail::RequestState> w2 = s;
-                connect_race(s->executor, std::move(addresses), copts,
+                s->connecting = std::make_shared<detail::ConnectRace>(s->executor, std::move(addresses), copts,
                     [w2, head = std::move(head)](Result<std::shared_ptr<AsyncByteStream>> conn) mutable {
                         auto s2 = w2.lock();
                         if (!s2 || s2->finished.load()) {
@@ -3164,15 +3000,13 @@ namespace megohttp {
                             if (conn && conn.value()) conn.value()->async_close(nullptr);
                             return;
                         }
+                        s2->connecting.reset();
                         if (!conn) { s2->fail(conn.error()); return; }
 
                         s2->stream = conn.value();
-                        // Phase 5: a connection opened while pooling is active must
-                        // be handed back when the request finishes, or the pool
-                        // would keep reserving a slot for a stream it never sees.
-                        if (s2->pool) s2->pooled_stream = conn.value();
                         begin_proxy_stage(s2, std::move(head));
                     });
+                s->connecting->start();
             });
             st->dns_cancel = dns_handle;
         }
@@ -3187,9 +3021,9 @@ namespace megohttp {
             st->phase = detail::RequestPhase::Resolve;
             std::weak_ptr<detail::RequestState> weak = st;
             auto handle = st->resolver->resolve(target.host, target.port,
-                [weak, head = std::move(head)](Result<AddressList> resolved) mutable {
+                [weak, gen = st->attempt_generation, head = std::move(head)](Result<AddressList> resolved) mutable {
                     auto s = weak.lock();
-                    if (!s || s->finished.load()) return;
+                    if (!s || s->finished.load() || gen != s->attempt_generation) return;
                     if (!resolved) { s->fail(resolved.error()); return; }
                     if (resolved.value().empty()) {
                         s->finish(Error{ErrorCode::DnsNoData, ErrorPhase::Resolve,
@@ -3197,12 +3031,10 @@ namespace megohttp {
                         return;
                     }
                     s->proxy_target_addr = resolved.value().front().bytes;
-                    // The last assignment of dns_cancel wins; a resolver that
-                    // answered inline leaves a completed handle here, and the
-                    // proxy lookup's real handle is installed by the callee.
                     resolve_proxy_and_race(s, s->proxy.host, s->proxy.port, std::move(head));
                 });
-            st->dns_cancel = handle;
+            // A synchronous target answer may already have installed the proxy lookup.
+            if (st->phase == detail::RequestPhase::Resolve) st->dns_cancel = handle;
         }
 
         // -------------------------------------------------------------------
@@ -3736,15 +3568,6 @@ namespace megohttp {
             st->on_terminal_cleanup = [weak_exchange]() {
                 if (auto ex = weak_exchange.lock()) ex->clear_pause_hold();
             };
-            // Cancel and total-timeout terminate through RequestState::finish(),
-            // never through Exchange::fail(). Give the state a weak hook so a
-            // streaming BodySink / MultipartSink still receives its promised
-            // on_error on those paths (multipart_sink.hpp names cancellation and
-            // timeout explicitly). Weak, so a finished Exchange is not kept alive
-            // and the hook is a no-op once it is gone.
-            st->sink_fail_notifier = [weak_exchange](const Error& e) {
-                if (auto ex = weak_exchange.lock()) ex->notify_failure_to_sinks(e);
-            };
             auto parser = std::make_unique<ResponseParser>(
                 *exchange, st->options.parser_limits);
             // The parser must know the request method: a response to HEAD never
@@ -3767,11 +3590,8 @@ namespace megohttp {
 
         // In-flight request tracking for shutdown(S2.6-02/04).
         std::mutex m_;
-        std::vector<std::weak_ptr<detail::RequestState>> in_flight_;
-        // Number of shutdown retirement jobs that have been posted but not yet
-        // run.  While this is non-zero the drained callback must not fire, even
-        // if every RequestState already looks finished.
-        std::atomic<int> retiring{0};
+        std::unordered_map<detail::RequestState*, std::weak_ptr<detail::RequestState>> in_flight_;
+        bool retiring{false};  // protected by m_ until the shutdown batch completes
         std::function<void()> drained_cb;
 
         void maybe_notify_drained() {
@@ -3782,13 +3602,7 @@ namespace megohttp {
                 // completion must not fire it early. Requiring `stopped` makes
                 // that intent explicit rather than incidental.
                 if (!stopped.load()) return;
-                // A retirement job in flight still holds its RequestState alive,
-                // and shutdown() itself keeps a strong reference in its local
-                // vector while it waits, so weak_ptr liveness cannot answer
-                // "have the retirements run yet". The counter is the only honest
-                // signal: it reaches zero when the last posted retirement job has
-                // executed its finish().
-                if (retiring.load() != 0) return;
+                if (!in_flight_.empty() || retiring) return;
                 if (drained_cb) { cb = std::move(drained_cb); drained_cb = nullptr; }
             }
             if (cb) cb();
@@ -3868,12 +3682,7 @@ namespace megohttp {
         if (!ex) {
             ex = detail::make_default_executor();
         }
-        // The submitter captures the Client by raw pointer. The session is
-        // expected to be cancelled before the Client dies (or the Client's
-        // shutdown retires it), and a dangling session past that point would be
-        // a caller error -- not something a weak_ptr can paper over here,
-        // because Client::request is called through impl_.
-        Impl* impl = impl_.get();
+        std::weak_ptr<Impl> weak = impl_;
 
         // An SSE stream is long-lived by definition. Inheriting the Client's
         // recv_timeout / total_timeout would kill every stream that is simply
@@ -3886,14 +3695,17 @@ namespace megohttp {
         sse_options.send_timeout = Duration::zero();
         sse_options.total_timeout = Duration::zero();
 
-        auto submitter = [impl, sse_options](Request req,
-                                             std::function<void(Result<Response>)> cb) {
-            impl->submit(std::move(req), std::move(cb),
-                         CancelHandle{}, std::make_shared<CancelState>(impl->executor),
-                         &sse_options);
+        auto session = std::make_shared<SseSession>(ex, SseSession::RequestSubmitter{},
+                                                    std::move(request), std::move(policy));
+        session->state_->submitter_ = [weak, sse_options](Request req, ResponseCallback cb,
+                                                 CancelHandle handle) {
+            if (auto impl = weak.lock()) {
+                impl->submit(req, std::move(cb), handle, handle.state(), &sse_options);
+            } else {
+                cb(Error{ErrorCode::Cancelled, ErrorPhase::None, string("client is gone")});
+            }
         };
-        return std::make_shared<SseSession>(ex, std::move(submitter),
-                                            std::move(request), std::move(policy));
+        return session;
     }
 #endif
 

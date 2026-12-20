@@ -15,6 +15,17 @@
 using namespace megohttp;
 
 int main() {
+    Client client;
+    client.shutdown();
+#if MEGOHTTP_HAS_GZIP
+    std::optional<Error> err;
+    auto decoder = make_content_decoder_chain({"gzip"},
+        [](const uint8_t*, size_t) { return true; }, {}, &err);
+    if (!decoder || err) return 9;
+#endif
+#if MEGOHTTP_HAS_BROTLI
+    if (!make_brotli_decoder()) return 10;
+#endif
     // Pure offline checks: no network, so this is a real link + run test of the
     // installed package rather than a compile-only probe.
     Request req(Method::Get, "http://example.com/path");

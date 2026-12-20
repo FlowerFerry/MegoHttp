@@ -20,7 +20,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <vector>
 #include <string>
 #include <thread>
 
@@ -43,6 +45,7 @@ namespace {
 // N requests over 1 accept means reuse really happened.
 class CountingServer {
 public:
+    explicit CountingServer(int first_status = 0) : first_status_(first_status) {}
     bool start() {
 #if defined(_WIN32)
         WSADATA wsa{};
@@ -76,10 +79,16 @@ public:
     void stop() {
         if (stopped_.exchange(true)) return;
         if (is_valid(listen_)) {
+#if !defined(_WIN32)
+            ::shutdown(listen_, SHUT_RDWR);
+#endif
             closesock(listen_);
-            listen_ = invalid_sock();
         }
         if (thread_.joinable()) thread_.join();
+        listen_ = invalid_sock();
+        // Each test destroys the client first. Wait for its peer to see EOF
+        // before destroying the counters and status used by serve().
+        for (auto& worker : workers_) worker.join();
     }
 
 private:
@@ -102,7 +111,7 @@ private:
             ++accepts_;
             // Serve every request on this connection until the client closes it
             // or sends Connection: close.
-            std::thread([this, c] { serve(c); }).detach();
+            workers_.emplace_back([this, c] { serve(c); });
         }
     }
 
@@ -122,7 +131,13 @@ private:
         while (!stopped_.load()) {
             const std::string head = read_request_head(c);
             if (head.empty()) break;   // client closed
-            ++requests_;
+            if (++requests_ == 1 && first_status_) {
+                // Keep the socket open after announcing close, so reuse is observable.
+                const auto reply = "HTTP/1.1 " + std::to_string(first_status_) +
+                    " End\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                if (::send(c, reply.data(), static_cast<int>(reply.size()), 0) <= 0) break;
+                continue;
+            }
 
             std::string lower = head;
             for (auto& ch : lower) ch = static_cast<char>(::tolower(static_cast<unsigned char>(ch)));
@@ -147,12 +162,14 @@ private:
         closesock(c);
     }
 
+    int first_status_;
     sock_t listen_{invalid_sock()};
     uint16_t port_{0};
     std::atomic<bool> stopped_{false};
     std::atomic<int> accepts_{0};
     std::atomic<int> requests_{0};
     std::thread thread_;
+    std::vector<std::thread> workers_;
 };
 
 std::string to_std(const string& s) { return std::string(s.data(), s.size()); }
@@ -185,6 +202,29 @@ ClientOptions pooling_options(size_t max_per_origin) {
 }
 
 } // namespace
+
+TEST_CASE("DNS failure returns the only pool reservation", "[pool][client]") {
+    struct NoData final : Resolver {
+        std::atomic<int> calls{0};
+        CancelHandle resolve(string, uint16_t, Callback cb) override {
+            ++calls;
+            cb(Error{ErrorCode::DnsNoData, ErrorPhase::Resolve, string("no data")});
+            return {};
+        }
+        const char* name() const noexcept override { return "no-data"; }
+    };
+    auto dns = std::make_shared<NoData>();
+    auto opts = pooling_options(1);
+    opts.pool.max_waiting = 0;
+    opts.resolver = dns;
+    Client client(opts);
+    for (int i = 0; i < 2; ++i) {
+        auto r = client.request_sync(Request(Method::Get, "http://pool.test/"));
+        REQUIRE_FALSE(r);
+        CHECK(r.error().code() == ErrorCode::DnsNoData);
+    }
+    CHECK(dns->calls.load() == 2);
+}
 
 TEST_CASE("two sequential requests reuse one pooled connection", "[pool][client]") {
     CountingServer srv;
@@ -224,7 +264,8 @@ TEST_CASE("without a pool each request opens its own connection",
     auto r2 = c.request_sync(Request(Method::Get, string(url.data(), url.size())));
     REQUIRE(r2);
 
-    CHECK(wait_for([&] { return srv.accepts() >= 2; }));
+    CHECK(wait_for([&] { return srv.accepts() >= 2; }));
+
     CHECK(wait_for([&] { return srv.requests() >= 2; }));
 }
 
@@ -291,3 +332,184 @@ TEST_CASE("per-origin limit caps concurrent connections", "[pool][client]") {
     // Both requests completed; the connection count must not exceed the limit.
     CHECK(srv.accepts() <= 1);
 }
+
+#if MEGOHTTP_HAS_SSE
+TEST_CASE("SSE terminal statuses honor Connection: close before the peer disconnects",
+          "[pool][client][sse]") {
+    for (int status : {204, 503}) {
+        CountingServer srv(status);
+        REQUIRE(srv.start());
+        auto options = pooling_options(1);
+        options.total_timeout = std::chrono::seconds(5);
+        Client client(options);
+        auto url = format("http://127.0.0.1:{}/", srv.port());
+        Request events(Method::Get, url);
+        events.set_sse_callback([](const SseEvent&) { return VoidResult{}; });
+        auto first = client.request_sync(events);
+        REQUIRE(first);
+        CHECK(first.value().head().status_code == status);
+        REQUIRE(client.request_sync(Request(Method::Get, url)));
+        CHECK(srv.accepts() == 2);
+    }
+}
+#endif
+
+namespace {
+struct PoolTestLoop final : Executor {
+    struct Alarm final : Timer {
+        bool cancelled{false};
+        std::function<void()> run;
+        void cancel() override { cancelled = true; }
+        bool is_cancelled() const noexcept override { return cancelled; }
+    };
+    std::deque<std::function<void()>> jobs;
+    std::vector<std::shared_ptr<Alarm>> alarms;
+    bool driving{false};
+    bool is_in_loop_thread() const noexcept override { return driving; }
+    TimePoint now() const noexcept override { return Clock::now(); }
+    void post(std::function<void()> job) override { jobs.push_back(std::move(job)); }
+    std::shared_ptr<Timer> schedule_after(megohttp::Duration, std::function<void()> fn) override {
+        auto timer = std::make_shared<Alarm>();
+        timer->run = std::move(fn);
+        alarms.push_back(timer);
+        return timer;
+    }
+    void drain() {
+        driving = true;
+        while (!jobs.empty()) {
+            auto fn = std::move(jobs.front());
+            jobs.pop_front();
+            fn();
+        }
+        driving = false;
+    }
+};
+
+struct PoolTestResolver final : Resolver {
+    int calls{0};
+    std::function<void(Callback)> respond;
+    const char* name() const noexcept override { return "controlled"; }
+    CancelHandle resolve(string, uint16_t, Callback cb) override {
+        ++calls;
+        if (respond) respond(std::move(cb));
+        return {};
+    }
+};
+} // namespace
+
+TEST_CASE("a retired connection deadline cannot end backoff or the next attempt",
+          "[pool][client][retry]") {
+    auto loop = std::make_shared<PoolTestLoop>();
+    auto dns = std::make_shared<PoolTestResolver>();
+    auto opts = pooling_options(1);
+    opts.executor = loop;
+    opts.resolver = dns;
+    opts.dns_timeout = megohttp::Duration::zero();
+    opts.connect_timeout = std::chrono::milliseconds(250);
+    opts.retry.max_retries = 1;
+    opts.retry.base_delay = std::chrono::milliseconds(600);
+    opts.retry.jitter = false;
+    Client client(opts);
+    dns->respond = [&](Resolver::Callback cb) {
+        // Inject a transient transport failure before the connection stage ends.
+        if (dns->calls == 1)
+            cb(Error{ErrorCode::ConnectionClosed, ErrorPhase::TcpConnect, string("dropped")});
+    };
+    int completed = 0;
+    ErrorCode code = ErrorCode::Success;
+    client.get("http://pool.test/", [&](auto r) {
+        ++completed;
+        if (!r) code = r.error().code();
+    });
+    loop->drain();
+    REQUIRE(loop->alarms.size() == 2);
+    auto stale = loop->alarms[0];
+    CHECK(stale->is_cancelled());
+    loop->post(stale->run);  // timer handler was queued before cancellation
+    loop->drain();
+    REQUIRE(completed == 0);
+    loop->post(loop->alarms[1]->run);
+    loop->drain();
+    REQUIRE(dns->calls == 2);
+    REQUIRE(loop->alarms.size() == 3);
+    loop->post(stale->run);
+    loop->drain();
+    CHECK(completed == 0);
+    loop->post(loop->alarms.back()->run);
+    loop->drain();
+    CHECK(completed == 1);
+    CHECK(code == ErrorCode::TimeoutConnect);
+    client.shutdown();
+    loop->drain();
+}
+
+TEST_CASE("borrowed loop retires pool waiters on the executor before reporting drained",
+          "[pool][client][shutdown]") {
+    auto loop = std::make_shared<PoolTestLoop>();
+    auto dns = std::make_shared<PoolTestResolver>();
+    auto opts = pooling_options(1);
+    opts.executor = loop;
+    opts.resolver = dns;
+    Client client(opts);
+    int cancelled = 0, drained = -1;
+    bool on_loop = true;
+    auto cb = [&](auto r) {
+        on_loop = on_loop && loop->is_in_loop_thread();
+        if (!r && r.error().code() == ErrorCode::Cancelled) ++cancelled;
+    };
+    client.get("http://pool.test/first", cb);
+    client.get("http://pool.test/queued", cb);
+    loop->drain();
+    REQUIRE(dns->calls == 1);
+    client.shutdown([&] { drained = cancelled; });
+    CHECK(cancelled == 0);
+    CHECK(drained == -1);
+    loop->drain();
+    CHECK(on_loop);
+    CHECK(cancelled == 2);
+    CHECK(drained == 2);
+    CHECK(dns->calls == 1);
+}
+
+#if MEGOHTTP_HAS_SSE
+TEST_CASE("SSE cancellation retires delayed TCP attempts and frees the only slot",
+          "[pool][client][sse][cancel]") {
+    auto loop = std::make_shared<PoolTestLoop>();
+    auto dns = std::make_shared<PoolTestResolver>();
+    auto opts = pooling_options(1);
+    opts.executor = loop;
+    opts.resolver = dns;
+    opts.dns_timeout = megohttp::Duration::zero();
+    opts.pool.max_waiting = 0;
+    Client client(opts);
+    dns->respond = [](Resolver::Callback cb) {
+        auto addresses = parse_ip_literal("127.0.0.1", 80);
+        addresses.push_back(addresses.front());
+        cb(std::move(addresses));
+    };
+    int completed = 0;
+    auto session = client.request_sse(Request(Method::Get, "http://pool.test/"), {});
+    session->on_complete([&] { ++completed; });
+    session->start();
+    loop->drain();
+    // The synthetic loop has no TCP backend. The first connect fails, leaving
+    // the other address waiting for its stagger timer.
+    REQUIRE(loop->alarms.size() >= 3);
+    REQUIRE_FALSE(loop->alarms.back()->is_cancelled());
+    session->cancel();
+    session->cancel();
+    loop->drain();
+    for (const auto& alarm : loop->alarms) {
+        CHECK(alarm->is_cancelled());
+        loop->post(alarm->run);
+    }
+    loop->drain();
+    CHECK(completed == 1);
+    dns->respond = {};
+    client.get("http://pool.test/next", [](auto) {});
+    loop->drain();
+    CHECK(dns->calls == 2);
+    client.shutdown();
+    loop->drain();
+}
+#endif

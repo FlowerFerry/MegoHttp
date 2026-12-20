@@ -147,6 +147,81 @@ TEST_CASE("content encoding header is parsed in wire order", "[content][decode]"
     CHECK(parse_content_encoding_header("   ").empty());
 }
 
+TEST_CASE("decoder factories and layered backpressure preserve every byte", "[content][decode]") {
+    const std::string payload(85000, 'A');
+    using Encoder = std::vector<uint8_t>(*)(const std::string&);
+    std::vector<std::pair<string, Encoder>> codecs;
+#if MEGOHTTP_HAS_GZIP
+    codecs.emplace_back("gzip", gzip_compress);
+    CHECK(make_gzip_decoder());
+#else
+    CHECK_FALSE(make_gzip_decoder());
+    CHECK_FALSE(make_gzip_decoder([](const uint8_t*, size_t) { return true; }));
+    CHECK(MGHTTP_HAS_FEATURE_GZIP == 0);
+    auto unsupported = run_chain({"gzip"}, gzip_compress(payload));
+    REQUIRE(unsupported.err);
+    CHECK(unsupported.err->code() == ErrorCode::ContentEncodingUnsupported);
+#endif
+#if MEGOHTTP_HAS_ZLIB
+    codecs.emplace_back("deflate", deflate_compress);
+    CHECK(make_deflate_decoder());
+#endif
+#if MEGOHTTP_HAS_BROTLI
+    codecs.emplace_back("br", brotli_compress);
+    CHECK(make_brotli_decoder());
+#else
+    CHECK_FALSE(make_brotli_decoder());
+#endif
+    for (const auto& inner : codecs) {
+        auto bytes = inner.second(payload);
+        REQUIRE(!bytes.empty());
+        std::string decoded;
+        auto collect = [&](const uint8_t* p, size_t n) {
+            decoded.append(reinterpret_cast<const char*>(p), n);
+            return true;
+        };
+        auto single = inner.first == "gzip" ? make_gzip_decoder(collect) :
+                      inner.first == "br" ? make_brotli_decoder(collect) : make_deflate_decoder(collect);
+        REQUIRE(single);
+        REQUIRE(single->feed(bytes.data(), bytes.size()));
+        REQUIRE(single->flush());
+        CHECK(decoded == payload);
+        for (const auto& outer : codecs) {
+            auto wrap = [&](size_t n) {
+                return outer.second(std::string(reinterpret_cast<const char*>(bytes.data()), n));
+            };
+            const std::vector<string> enc{inner.first, outer.first};
+            auto wire = wrap(bytes.size());
+            REQUIRE(!wire.empty());
+            std::optional<Error> err;
+            std::unique_ptr<ContentDecoderChain> chain;
+            decoded.clear();
+            int calls = 0;
+            chain = make_content_decoder_chain(enc, [&](const uint8_t* p, size_t n) {
+                ++calls;
+                chain->pause();
+                return collect(p, n);
+            }, {}, &err);
+            REQUIRE(chain);
+            REQUIRE(chain->feed(wire.data(), wire.size()));
+            CHECK(calls == 1);
+            for (int i = 0; i < 10 && !chain->is_finished(); ++i) {
+                int before = calls;
+                REQUIRE(chain->resume());
+                CHECK(calls <= before + 1);
+            }
+            REQUIRE(chain->flush());
+            CHECK(chain->is_finished());
+            CHECK(decoded == payload);
+            auto truncated = run_chain(enc, wrap(bytes.size() - 1));
+            REQUIRE(truncated.err);
+            CHECK(truncated.err->code() == ErrorCode::ContentDecodingFailed);
+            wire.pop_back();
+            CHECK(run_chain(enc, wire).err.has_value());
+        }
+    }
+}
+
 TEST_CASE("gzip round trip decodes to the original bytes", "[content][decode][gzip]") {
 #if MEGOHTTP_HAS_GZIP
     const auto wire = gzip_compress(kPayload);
@@ -206,7 +281,7 @@ TEST_CASE("corrupt gzip is reported as ContentDecodingFailed",
 }
 
 TEST_CASE("deflate (zlib wrapper) round trip", "[content][decode][deflate]") {
-#if MEGOHTTP_HAS_GZIP
+#if MEGOHTTP_HAS_ZLIB
     const auto wire = deflate_compress(kPayload);
     REQUIRE(!wire.empty());
     auto oc = run_chain({"deflate"}, wire);
@@ -260,6 +335,7 @@ TEST_CASE("truncated brotli is reported", "[content][decode][br]") {
     CHECK(oc.err->code() == ErrorCode::ContentDecodingFailed);
 }
 
+#if MEGOHTTP_HAS_GZIP
 TEST_CASE("a two-layer gzip+br chain decodes in reverse order",
           "[content][decode][multi]") {
     // Wire order "gzip, br" means: original -> gzip -> br.
@@ -274,6 +350,7 @@ TEST_CASE("a two-layer gzip+br chain decodes in reverse order",
     CHECK(oc.out == kPayload);
 }
 
+#endif
 #else
 
 TEST_CASE("brotli is reported unsupported when not compiled in",

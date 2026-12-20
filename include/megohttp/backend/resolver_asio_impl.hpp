@@ -22,7 +22,7 @@ namespace detail {
         template<typename Executor>
         AsioResolveRequest(Executor& ex, uint16_t p,
                            Resolver::Callback c, std::shared_ptr<CancelState> st)
-            : resolver(asio::make_strand(ex.get_executor())),
+            : resolver(ex.strand()),
               cb(std::move(c)),
               state(std::move(st)),
               port(p) {}
@@ -124,7 +124,7 @@ namespace detail {
 
         // The resolver request self-holds through the async call.
         auto req = std::make_shared<detail::AsioResolveRequest>(
-            *asio_exec->context(), port, std::move(cb), state);
+            *asio_exec, port, std::move(cb), state);
 
         state->on_cancel([req]() {
             req->cancelled.store(true);

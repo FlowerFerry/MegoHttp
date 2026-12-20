@@ -34,7 +34,7 @@ namespace megohttp {
 
     // --- Gzip decoder (zlib, wbits=31) -----------------------------------
 
-#if MEGOHTTP_HAS_ZLIB
+#if MEGOHTTP_HAS_GZIP && MEGOHTTP_HAS_ZLIB
     class GzipDecoder final : public ContentDecoder {
     public:
         explicit GzipDecoder(ContentDecoderChain::OutputCallback on_output)
@@ -52,12 +52,12 @@ namespace megohttp {
         }
 
         VoidResult feed(const uint8_t* data, size_t size) override {
-            if (size == 0) return VoidResult{};
+            if (finished_) return VoidResult{};
             stream_.next_in = const_cast<uint8_t*>(data);
             stream_.avail_in = static_cast<uInt>(size);
 
             uint8_t out_buf[32768];
-            while (stream_.avail_in > 0) {
+            for (;;) {
                 stream_.next_out = out_buf;
                 stream_.avail_out = sizeof(out_buf);
 
@@ -72,6 +72,7 @@ namespace megohttp {
                 if (rc == Z_DATA_ERROR) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("corrupt gzip data")};
                 if (rc == Z_MEM_ERROR) return Error{ErrorCode::OutOfMemory, ErrorPhase::Receive, string("out of memory during inflate")};
                 if (rc != Z_OK) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("unexpected inflate return code")};
+                if (paused_) { retain_input(stream_.next_in, stream_.avail_in); break; }
                 if (stream_.avail_out == 0) continue;
                 break;
             }
@@ -112,7 +113,7 @@ namespace megohttp {
         z_stream stream_{};
         bool finished_{false};
     };
-#endif // MEGOHTTP_HAS_ZLIB
+#endif // MEGOHTTP_HAS_GZIP && MEGOHTTP_HAS_ZLIB
 
     // --- Brotli decoder --------------------------------------------------
 
@@ -129,7 +130,7 @@ namespace megohttp {
         }
 
         VoidResult feed(const uint8_t* data, size_t size) override {
-            if (size == 0) return VoidResult{};
+            if (finished_) return VoidResult{};
             const uint8_t* next_in = data;
             size_t avail_in = size;
             uint8_t out_buf[32768];
@@ -152,6 +153,7 @@ namespace megohttp {
                 if (result == BROTLI_DECODER_RESULT_SUCCESS) { finished_ = true; return VoidResult{}; }
                 if (result == BROTLI_DECODER_RESULT_ERROR) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("brotli decompression error")};
                 if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) return VoidResult{};
+                if (paused_) { retain_input(next_in, avail_in); return VoidResult{}; }
                 // NEEDS_MORE_OUTPUT: keep going, the decoder still has data.
             }
         }
@@ -206,11 +208,11 @@ namespace megohttp {
         }
 
         VoidResult feed(const uint8_t* data, size_t size) override {
-            if (size == 0) return VoidResult{};
+            if (finished_) return VoidResult{};
             stream_.next_in = const_cast<uint8_t*>(data);
             stream_.avail_in = static_cast<uInt>(size);
             uint8_t out_buf[32768];
-            while (stream_.avail_in > 0) {
+            for (;;) {
                 stream_.next_out = out_buf; stream_.avail_out = sizeof(out_buf);
                 int rc = inflate(&stream_, Z_NO_FLUSH);
                 size_t produced = sizeof(out_buf) - stream_.avail_out;
@@ -220,6 +222,8 @@ namespace megohttp {
                 if (rc == Z_DATA_ERROR) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("corrupt deflate")};
                 if (rc == Z_MEM_ERROR) return Error{ErrorCode::OutOfMemory, ErrorPhase::Receive, string("out of memory")};
                 if (rc != Z_OK) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("unexpected inflate")};
+                if (paused_) { retain_input(stream_.next_in, stream_.avail_in); break; }
+                if (!stream_.avail_in && stream_.avail_out) break;
             }
             return VoidResult{};
         }
@@ -253,22 +257,41 @@ namespace megohttp {
     };
 #endif // MEGOHTTP_HAS_ZLIB
 
-    // --- Stub factories (the real wiring is in the chain factory below) ---
-
-    inline std::unique_ptr<ContentDecoder> make_gzip_decoder() {
-#if MEGOHTTP_HAS_GZIP
-        return nullptr;  // Use the constructor directly in the chain factory.
+    inline std::unique_ptr<ContentDecoder> make_gzip_decoder(ContentDecoderChain::OutputCallback cb) {
+#if MEGOHTTP_HAS_GZIP && MEGOHTTP_HAS_ZLIB
+        return std::make_unique<GzipDecoder>(std::move(cb));
 #else
+        (void)cb;
         return nullptr;
 #endif
     }
 
-    inline std::unique_ptr<ContentDecoder> make_brotli_decoder() {
+    inline std::unique_ptr<ContentDecoder> make_brotli_decoder(ContentDecoderChain::OutputCallback cb) {
+#if MEGOHTTP_HAS_BROTLI
+        return std::make_unique<BrotliDecoderImpl>(std::move(cb));
+#else
+        (void)cb;
         return nullptr;
+#endif
     }
 
-    inline std::unique_ptr<ContentDecoder> make_deflate_decoder() {
+    inline std::unique_ptr<ContentDecoder> make_deflate_decoder(ContentDecoderChain::OutputCallback cb) {
+#if MEGOHTTP_HAS_ZLIB
+        return std::make_unique<DeflateDecoderImpl>(std::move(cb));
+#else
+        (void)cb;
         return nullptr;
+#endif
+    }
+
+    inline std::unique_ptr<ContentDecoder> make_gzip_decoder() {
+        return make_gzip_decoder([](const uint8_t*, size_t) { return true; });
+    }
+    inline std::unique_ptr<ContentDecoder> make_deflate_decoder() {
+        return make_deflate_decoder([](const uint8_t*, size_t) { return true; });
+    }
+    inline std::unique_ptr<ContentDecoder> make_brotli_decoder() {
+        return make_brotli_decoder([](const uint8_t*, size_t) { return true; });
     }
 
     // ======================================================================
@@ -283,6 +306,7 @@ namespace megohttp {
         DecoderLimits limits_;
         OutputCallback final_output_;
         std::vector<std::shared_ptr<ContentDecoder>> decoders_;
+        std::shared_ptr<std::optional<Error>> error_{std::make_shared<std::optional<Error>>()};
         uint64_t wire_bytes_{0};
         uint64_t decoded_bytes_{0};
     };
@@ -311,17 +335,50 @@ namespace megohttp {
             return Error{ErrorCode::ContentDecodingResourceExceeded, ErrorPhase::Receive,
                          string("compressed wire bytes exceed limit")};
         }
-        return impl_->decoders_.front()->feed(data, size);
+        auto r = impl_->decoders_.front()->feed(data, size);
+        if (*impl_->error_) return **impl_->error_;
+        return r;
+    }
+
+    inline void ContentDecoderChain::pause() noexcept {
+        paused_ = true;
+        for (auto& d : impl_->decoders_) d->paused_ = true;
+    }
+
+    inline VoidResult ContentDecoderChain::resume() {
+        if (!paused_) return VoidResult{};
+        paused_ = false;
+        // Drain downstream input before its producer runs again.
+        for (auto it = impl_->decoders_.rbegin(); it != impl_->decoders_.rend(); ++it) {
+            auto& d = **it;
+            d.paused_ = false;
+            if (d.is_finished()) continue;
+            std::vector<uint8_t> pending;
+            pending.swap(d.pending_input_);
+            auto r = d.feed(pending.data(), pending.size());
+            if (*impl_->error_) return **impl_->error_;
+            if (!r || paused_) return r;
+        }
+        return VoidResult{};
     }
 
     inline VoidResult ContentDecoderChain::flush() {
-        if (impl_->decoders_.empty()) return VoidResult{};
-        return impl_->decoders_.front()->flush();
+        for (auto& d : impl_->decoders_) {
+            if (paused_) break;
+            if (d->is_finished()) continue;
+            auto r = d->flush();
+            if (*impl_->error_) return **impl_->error_;
+            if (!r) return r;
+            if (!paused_ && !d->is_finished())
+                return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive,
+                             string("incomplete content encoding")};
+        }
+        return VoidResult{};
     }
 
     inline bool ContentDecoderChain::is_finished() const noexcept {
-        if (impl_->decoders_.empty()) return true;
-        return impl_->decoders_.front()->is_finished();
+        return !paused_ && std::all_of(impl_->decoders_.begin(), impl_->decoders_.end(),
+                                      [](const auto& d) { return d->is_finished(); });
     }
 
     // --- Helper callbacks -------------------------------------------------
@@ -344,7 +401,7 @@ namespace megohttp {
             }
             auto r = next_decoder->feed(data, size);
             if (!r) {
-                *err_slot = r.error();
+                if (!*err_slot) *err_slot = r.error();
                 return false;
             }
             return true;
@@ -402,8 +459,8 @@ namespace megohttp {
             std::shared_ptr<ContentDecoder> decoder;
 
             if (enc == "gzip") {
-#if MEGOHTTP_HAS_ZLIB
-                decoder = std::make_shared<GzipDecoder>(current_cb);
+#if MEGOHTTP_HAS_GZIP && MEGOHTTP_HAS_ZLIB
+                decoder = make_gzip_decoder(current_cb);
 #else
                 *err_slot = Error{ErrorCode::ContentEncodingUnsupported, ErrorPhase::Receive,
                                   string("gzip content encoding is not compiled in")};
@@ -411,7 +468,7 @@ namespace megohttp {
 #endif
             } else if (enc == "br") {
 #if MEGOHTTP_HAS_BROTLI
-                decoder = std::make_shared<BrotliDecoderImpl>(current_cb);
+                decoder = make_brotli_decoder(current_cb);
 #else
                 *err_slot = Error{ErrorCode::ContentEncodingUnsupported, ErrorPhase::Receive,
                                   string("brotli content encoding is not compiled in")};
@@ -419,7 +476,7 @@ namespace megohttp {
 #endif
             } else if (enc == "deflate") {
 #if MEGOHTTP_HAS_ZLIB
-                decoder = std::make_shared<DeflateDecoderImpl>(current_cb);
+                decoder = make_deflate_decoder(current_cb);
 #else
                 *err_slot = Error{ErrorCode::ContentEncodingUnsupported, ErrorPhase::Receive,
                                   string("deflate content encoding is not compiled in")};
@@ -442,6 +499,7 @@ namespace megohttp {
         // its reverse. The chain owns every decoder; the callbacks capture raw
         // pointers, which stay valid because the chain outlives them.
         auto chain = std::make_unique<ContentDecoderChain>(limits, final_cb);
+        chain->impl_->error_ = shared_err;
         for (auto it = built.rbegin(); it != built.rend(); ++it) {
             chain->impl_->decoders_.push_back(*it);
         }

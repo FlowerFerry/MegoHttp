@@ -58,6 +58,8 @@ namespace megohttp {
                    Request request,
                    SseReconnectPolicy reconnect_policy);
         ~SseSession();
+        SseSession(const SseSession&) = delete;
+        SseSession& operator=(const SseSession&) = delete;
 
         // Set callbacks. Must be called before start().
         void on_event(EventCallback cb);
@@ -82,8 +84,8 @@ namespace megohttp {
         bool is_receive_paused() const noexcept;
 
         // Query state.
-        bool is_active() const { return active_.load(); }
-        bool is_cancelled() const { return cancelled_.load(); }
+        bool is_active() const;
+        bool is_cancelled() const;
 
         // The last event ID received. Used for reconnection.
         std::optional<string> last_event_id() const;
@@ -92,36 +94,51 @@ namespace megohttp {
         void deliver_event(const SseEvent& event);
 
     private:
-        void attempt_connection();
-        void schedule_reconnect(const Error& err);
-        void terminate(const Error& err);
-        void terminate();
+        friend class Client;
+        // A session can also be constructed on the stack. Only this state
+        // needs shared ownership while a submitter or timer is calling back.
+        struct State : std::enable_shared_from_this<State> {
+            State(std::shared_ptr<Executor>, RequestSubmitter, Request, SseReconnectPolicy);
+            void start();
+            void cancel();
+            void deliver_event(const SseEvent& event);
+            void attempt_connection();
+            void request_finished(Result<Response> result);
+            void schedule_reconnect(const Error& err);
+            void terminate(const Error& err);
+            void terminate();
 
-        std::shared_ptr<Executor> executor_;
-        RequestSubmitter submitter_;
-        Request request_;
-        SseReconnectPolicy reconnect_policy_;
+            std::shared_ptr<Executor> executor_;
+            // The public submitter predates physical cancellation. Client also
+            // receives the token published before each (possibly inline) submit.
+            std::function<void(Request, std::function<void(Result<Response>)>, CancelHandle)> submitter_;
+            CancelHandle current_;
+            std::shared_ptr<Timer> reconnect_timer_;
+            Request request_;
+            SseReconnectPolicy reconnect_policy_;
 
-        // Callbacks
-        EventCallback event_cb_;
-        ErrorCallback error_cb_;
-        CompleteCallback complete_cb_;
+            // Callbacks
+            EventCallback event_cb_;
+            ErrorCallback error_cb_;
+            CompleteCallback complete_cb_;
 
-        // State
-        std::atomic<bool> active_{false};
-        std::atomic<bool> cancelled_{false};
-        std::optional<string> last_event_id_;
-        // The last server-suggested retry: field, in milliseconds.
-        std::optional<int> event_retry_;
-        size_t reconnect_attempts_{0};
-        TimePoint session_start_;
+            // State
+            std::atomic<bool> active_{false};
+            std::atomic<bool> cancelled_{false};
+            std::optional<string> last_event_id_;
+            // The last server-suggested retry: field, in milliseconds.
+            std::optional<int> event_retry_;
+            size_t reconnect_attempts_{0};
+            TimePoint session_start_;
 
-        // Backpressure for the current physical connection. The Request carries
-        // it into the Client's SSE path.
-        std::shared_ptr<Request::BodySinkFlow> flow_;
+            // Backpressure for the current physical connection. The Request carries
+            // it into the Client's SSE path.
+            std::shared_ptr<Request::BodySinkFlow> flow_;
 
-        // Synchronization
-        mutable std::mutex mutex_;
+            // Synchronization
+            mutable std::mutex mutex_;
+        };
+        std::shared_ptr<State> state_;
     };
 
 } // namespace megohttp

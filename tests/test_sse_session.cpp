@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -113,13 +114,22 @@ namespace {
 
         void stop() {
             running_ = false;
-            if (ls_ != kBadSock) { sock_close(ls_); ls_ = kBadSock; }
+            if (ls_ != kBadSock) {
+#if !defined(_WIN32)
+                ::shutdown(ls_, SHUT_RDWR);
+#endif
+                sock_close(ls_);
+            }
             if (th_.joinable()) th_.join();
+            ls_ = kBadSock;
         }
 
         uint16_t port() const { return port_; }
         size_t connections() const { return connections_; }
-        std::vector<std::string> request_heads() const { return heads_; }
+        std::vector<std::string> request_heads() const {
+            std::lock_guard<std::mutex> lock(heads_mutex_);
+            return heads_;
+        }
 
     private:
         void serve() {
@@ -138,7 +148,14 @@ namespace {
                     if (n <= 0) break;
                     head.append(buf, static_cast<size_t>(n));
                 }
-                heads_.push_back(head);
+                if (head.find("\r\n\r\n") == std::string::npos) {
+                    sock_close(c);
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(heads_mutex_);
+                    heads_.push_back(std::move(head));
+                }
 
                 const Reply& r = replies_[idx < replies_.size() ? idx : replies_.size() - 1];
                 ++idx;
@@ -170,10 +187,167 @@ namespace {
         std::thread th_;
         std::vector<Reply> replies_;
         std::atomic<size_t> connections_{0};
+        mutable std::mutex heads_mutex_;
         std::vector<std::string> heads_;
     };
 
 } // namespace
+
+TEST_CASE("sse session manages requests and backoff work", "[sse][session][lifecycle]") {
+    struct TestTimer : Timer {
+        bool stopped{false};
+        void cancel() override { stopped = true; }
+        bool is_cancelled() const noexcept override { return stopped; }
+    };
+    struct Loop : Executor {
+        std::vector<std::function<void()>> jobs;
+        std::shared_ptr<TestTimer> timer;
+        std::function<void()> fire;
+        void post(std::function<void()> fn) override { jobs.push_back(std::move(fn)); }
+        void drain() {
+            while (!jobs.empty()) {
+                auto batch = std::move(jobs);
+                jobs.clear();
+                for (auto& fn : batch) fn();
+            }
+        }
+        bool is_in_loop_thread() const noexcept override { return true; }
+        TimePoint now() const noexcept override { return Clock::now(); }
+        std::shared_ptr<Timer> schedule_after(megohttp::Duration, std::function<void()> fn) override {
+            fire = std::move(fn);
+            return timer = std::make_shared<TestTimer>();
+        }
+    };
+    auto loop = std::make_shared<Loop>();
+    Request req(Method::Get, "http://events.test/");
+    SseReconnectPolicy policy;
+    policy.auto_reconnect = true;
+    SECTION("in flight") {
+        struct Parked : Resolver {
+            std::shared_ptr<CancelState> state;
+            const char* name() const noexcept override { return "parked"; }
+            CancelHandle resolve(string, uint16_t, Callback) override {
+                state = std::make_shared<CancelState>();
+                return CancelHandle(state);
+            }
+        };
+        auto dns = std::make_shared<Parked>();
+        ClientOptions opts;
+        opts.executor = loop;
+        opts.resolver = dns;
+        opts.dns_timeout = opts.connect_timeout = 0ms;
+        Client client(opts);
+        auto session = client.request_sse(req, policy);
+        session->start();
+        loop->drain();
+        REQUIRE(dns->state);
+        REQUIRE_FALSE(dns->state->is_cancelled());
+        session->cancel();
+        loop->drain();
+        CHECK(dns->state->is_cancelled());
+        client.shutdown();
+        loop->drain();
+    }
+    SECTION("absent id preserves the resume header, empty id clears it") {
+        req.headers().set("Last-Event-ID", "seed");
+        std::vector<Request> sent;
+        SseSession::RequestSubmitter submit = [&](Request r, auto done) {
+            sent.push_back(r);
+            SseEvent event;
+            if (sent.size() == 1) event.id = string("42");
+            if (sent.size() == 3) event.id = string{};
+            (*r.sse_callback())(event);
+            done(Error{ErrorCode::ConnectionReset, ErrorPhase::Receive, string("drop")});
+        };
+        auto session = std::make_shared<SseSession>(loop, submit, req, policy);
+        session->start();
+        for (int i = 0; i < 3; ++i) {
+            auto fire = std::move(loop->fire);
+            REQUIRE(fire);
+            fire();
+        }
+        REQUIRE(sent.size() == 4);
+        CHECK(sent[0].headers().get("Last-Event-ID").value_or("") == "seed");
+        CHECK(sent[1].headers().get("Last-Event-ID").value_or("") == "42");
+        CHECK(sent[2].headers().get("Last-Event-ID").value_or("") == "42");
+        CHECK_FALSE(sent[3].headers().get("Last-Event-ID"));
+        CHECK_FALSE(session->last_event_id());
+        session->cancel();
+    }
+    SECTION("stack-owned session accepts callbacks and ignores late delivery") {
+        std::vector<Request> sent;
+        std::function<void(Result<Response>)> finish;
+        int events = 0, completed = 0;
+        {
+            SseSession session(loop, [&](Request r, auto done) {
+                sent.push_back(std::move(r));
+                finish = std::move(done);
+            }, req, policy);
+            session.on_event([&](const SseEvent&) { ++events; });
+            session.on_complete([&] { ++completed; });
+            session.start();
+            REQUIRE(sent.size() == 1);
+            (*sent[0].sse_callback())(SseEvent{});
+            CHECK(events == 1);
+            finish(Error{ErrorCode::ConnectionReset, ErrorPhase::Receive, string("drop")});
+            REQUIRE(loop->fire);
+            auto reconnect = std::move(loop->fire);
+            reconnect();
+            REQUIRE(sent.size() == 2);
+            finish(Error{ErrorCode::Cancelled, ErrorPhase::None, string("stop")});
+            CHECK_FALSE(session.is_active());
+            CHECK(completed == 1);
+        }
+        (*sent.back().sse_callback())(SseEvent{});
+        finish(Error{ErrorCode::ConnectionReset, ErrorPhase::Receive, string("late")});
+        CHECK(events == 1);
+        CHECK(completed == 1);
+    }
+    SECTION("SSE suppresses the client total deadline but ordinary requests keep it") {
+        struct Parked : Resolver {
+            const char* name() const noexcept override { return "parked"; }
+            CancelHandle resolve(string, uint16_t, Callback) override { return {}; }
+        };
+        ClientOptions opts;
+        opts.executor = loop;
+        opts.resolver = std::make_shared<Parked>();
+        opts.dns_timeout = opts.connect_timeout = 0ms;
+        opts.total_timeout = 120ms;
+        Client client(opts);
+        auto session = client.request_sse(req, policy);
+        session->start();
+        loop->drain();
+        CHECK_FALSE(loop->timer);
+        session->cancel();
+        loop->drain();
+        bool timed_out = false;
+        client.request(req, [&](auto r) { timed_out = !r && r.error().code() == ErrorCode::TimeoutTotal; });
+        loop->drain();
+        REQUIRE(loop->fire);
+        loop->fire();
+        CHECK(timed_out);
+        client.shutdown();
+        loop->drain();
+    }
+    SECTION("pending reconnect with the public void submitter") {
+        int calls = 0;
+        SseSession::RequestSubmitter submit = [&](Request, auto done) {
+            ++calls;
+            done(Error{ErrorCode::ConnectionReset, ErrorPhase::Receive, string("drop")});
+        };
+        auto session = std::make_shared<SseSession>(loop, submit, req, policy);
+        session->start();
+        REQUIRE(loop->timer);
+        session->cancel();
+        session->cancel();
+        CHECK(loop->timer->is_cancelled());
+        std::weak_ptr<SseSession> weak = session;
+        session.reset();
+        CHECK(weak.expired());
+        loop->fire(); // A queued timer handler can still run after cancel.
+        CHECK(calls == 1);
+    }
+}
 
 TEST_CASE("sse session delivers events from one connection", "[sse][session]") {
     sock_init();
@@ -267,7 +441,9 @@ TEST_CASE("sse session reconnects and sends Last-Event-ID", "[sse][session]") {
     session->start();
 
     // Two connections must happen, and the second must carry Last-Event-ID: 9.
-    CHECK(wait_until([&] { return srv.connections() >= 2; }, 5000));
+    // accept() precedes reading the request. Wait for the actual headers.
+    REQUIRE(wait_until([&] { return srv.request_heads().size() >= 2; }, 5000));
+    CHECK(srv.connections() >= 2);
 
     const auto heads = srv.request_heads();
     REQUIRE(heads.size() >= 2);

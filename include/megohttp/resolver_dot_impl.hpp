@@ -361,7 +361,8 @@ namespace megohttp {
     // -----------------------------------------------------------------------
 
     inline DotResolver::DotResolver(std::shared_ptr<Executor> executor, DotOptions options)
-        : executor_(std::move(executor)), options_(std::move(options)) {}
+        : executor_(std::move(executor)), options_(std::move(options)),
+          cache_(options_.cache) {}
 
     inline DotResolver::~DotResolver() {
         if (conn_) conn_->close();
@@ -382,10 +383,9 @@ namespace megohttp {
             return handle;
         }
 
-        // Check the TTL-driven cache first (task book 9-A.6). A negative entry
-        // (NXDOMAIN / NODATA) returns an empty list -- not an error.
-        if (auto cached = cache_.get(host, port,
-                                      static_cast<uint16_t>(::megohttp::dns::RecordType::A))) {
+        // A negative hit must deliver the same error as the wire response.
+        if (auto cached = cache_.get_result(
+                host, port, static_cast<uint16_t>(::megohttp::dns::RecordType::A))) {
             executor_->post([cb, answers = std::move(*cached), cancel]() {
                 if (cancel && cancel->is_cancelled()) return;
                 if (cb) cb(answers);
@@ -401,7 +401,6 @@ namespace megohttp {
         q->qtype = ::megohttp::dns::RecordType::A;
         q->cb = std::move(cb);
         q->cancel = cancel;
-        q->self = q;
 
         // Everything below touches resolver state, so it runs on the loop.
         auto self = shared_from_this();
@@ -763,11 +762,12 @@ namespace megohttp {
             case ResponseCode::NxDomain: {
                 // NXDOMAIN is a definitive answer, so it is negatively cached
                 // per RFC 2308 using the SOA MINIMUM (task book 9-A.6).
-                if (auto neg = negative_cache_ttl(msg)) {
-                    cache_.put_negative(q->host, q->qport, qtype, *neg);
+                Error error{ErrorCode::DnsNameNotFound, ErrorPhase::Resolve,
+                            string("DoT: NXDOMAIN")};
+                if (auto neg = negative_cache_ttl(msg); options_.accept_no_data && neg) {
+                    cache_.put_negative_error(q->host, q->qport, qtype, *neg, error);
                 }
-                q->cb(Error{ErrorCode::DnsNameNotFound, ErrorPhase::Resolve,
-                            string("DoT: NXDOMAIN")});
+                q->cb(error);
                 return;
             }
             case ResponseCode::ServFail:
@@ -814,11 +814,12 @@ namespace megohttp {
             // meaning "this name has no records of that type" (9-A.5). It is
             // negatively cached like NXDOMAIN -- the name exists but this type
             // is absent.
-            if (auto neg = negative_cache_ttl(msg)) {
-                cache_.put_negative(q->host, q->qport, qtype, *neg);
+            Error error{ErrorCode::DnsNoData, ErrorPhase::Resolve,
+                        string("DoT: NOERROR with no address records")};
+            if (auto neg = negative_cache_ttl(msg); options_.accept_no_data && neg) {
+                cache_.put_negative_error(q->host, q->qport, qtype, *neg, error);
             }
-            q->cb(Error{ErrorCode::DnsNoData, ErrorPhase::Resolve,
-                        string("DoT: NOERROR with no address records")});
+            q->cb(error);
             return;
         }
 

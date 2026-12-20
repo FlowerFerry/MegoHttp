@@ -800,6 +800,28 @@ TEST_CASE("CachingResolver does not cache across ports or hosts", "[resolver][ca
     ex->shutdown();
 }
 
+TEST_CASE("CachingResolver coalesces identical queued lookups", "[resolver][caching][dnsfix]") {
+    auto ex = UvExecutor::create_internal();
+    REQUIRE(ex);
+    auto manual = std::make_shared<ManualResolver>();
+    CachingResolver::Options opts;
+    opts.max_in_flight = 1;
+    auto resolver = std::make_shared<CachingResolver>(ex, manual, opts);
+    int answered = 0;
+    for (const char* host : {"a.test", "b.test", "B.test"}) {
+        resolver->resolve(string(host), 80, [&](Result<AddressList> r) {
+            if (r) ++answered;
+        });
+    }
+    CHECK(resolver->queued_count() == 1);
+    manual->answer(0);
+    manual->answer(1);
+    CHECK(manual->call_count() == 2);
+    CHECK(answered == 3);
+    CHECK(resolver->in_flight_count() == 0);
+    ex->shutdown();
+}
+
 TEST_CASE("CachingResolver caps concurrent upstream lookups", "[resolver][caching]") {
     auto ex = UvExecutor::create_internal();
     REQUIRE(ex != nullptr);

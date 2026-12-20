@@ -14,7 +14,7 @@ Evidence rules (so a reviewer can re-check every number):
   * `_matrix.json` carries both the per-config aggregate and every suite's
     rc/assertions/cases/skipped/summary/log path.
 """
-import glob
+from build_matrix import CONFIGS as BUILD_CONFIGS, R
 import json
 import os
 import re
@@ -26,26 +26,8 @@ def kill_process_tree(pid):
         subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)],
                        capture_output=True)
 
-R = r'D:\_mego_openlib\MegoHttp'
-# subdir is '' for Ninja (single-config) and 'Release' for the VS generator.
-# Getting this wrong reports the PREVIOUS run's numbers, because the glob simply
-# finds nothing and the suite count silently drops.
-CONFIGS = [
-    ('build_msvc', ''),
-    ('build_msvc_std', ''),
-    ('build_msvc_no_uvw', ''),
-    ('build_msvc_no_uvw_std', ''),
-    ('build_msvc_asio', ''),
-    ('build_msvc_asio_std', ''),
-    ('build_msvc_mbedtls', 'Release'),
-    ('build_msvc_mbedtls_std', ''),
-    ('build_tls_none', 'Release'),
-    ('build_msvc_tls_none_memepp', ''),
-    ('build_msvc_asio_mbedtls', ''),
-    ('build_msvc_asio_mbedtls_std', ''),
-    ('build_msvc_asio_tls_none', ''),
-    ('build_msvc_asio_tls_none_std', ''),
-]
+CONFIGS = [(name, 'Release' if 'Visual Studio' in flags else '')
+           for name, flags in BUILD_CONFIGS]
 
 # Optional filters, used when re-checking one configuration or when proving the
 # failure path: MGHTTP_MATRIX_CONFIGS=build_msvc, MGHTTP_MATRIX_JSON=_matrix_x.json.

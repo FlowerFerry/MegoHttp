@@ -168,6 +168,9 @@ namespace megohttp {
         //
         // The callback always runs on the executor thread.
         void acquire(const PoolKey& key, AcquireCallback on_result);
+        // An owner can withdraw its queued callback before a slot is granted.
+        void acquire_for(const PoolKey& key, const void* owner, AcquireCallback on_result);
+        void cancel_wait(const void* owner);
 
         // Return a connection for reuse. `finished_cleanly == false` closes it
         // instead of pooling it -- that is the S2.1-03 rule (a connection whose
@@ -198,6 +201,7 @@ namespace megohttp {
         struct Waiter {
             PoolKey key;
             AcquireCallback callback;
+            const void* owner;
         };
 
         // Frees a reserved slot and, if anyone is waiting, hands the slot over.
@@ -206,6 +210,10 @@ namespace megohttp {
         bool try_reserve(const PoolKey& key);
         // Give the next compatible waiter a chance to proceed.
         void serve_waiters();
+        void arm_idle_timer();
+        std::shared_ptr<Timer> idle_timer_;
+        // Invalidated on cancel/destruction, including for stack-owned pools.
+        std::shared_ptr<int> timer_token_;
 
         std::shared_ptr<Executor> executor_;
         PoolOptions options_;

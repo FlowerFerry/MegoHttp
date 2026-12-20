@@ -139,7 +139,7 @@ message(STATUS "  Enable Coroutines: ${MGHTTP_ENABLE_COROUTINES}")
 
 # MemeString ships its prebuilt runtime next to the source tree; deps/MemeString is
 # a checkout without build artifacts. Allow either location.
-set(MEMESTRING_BIN_DIR "${MEMESTRING_ROOT}")
+set(MEMESTRING_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/deps/MemeString" CACHE PATH "MemeString checkout")
 # The checkout at deps/MemeString carries no build artifacts; the built runtime
 # lives wherever the MemeString project was built. Override with
 # -DMEMESTRING_RUNTIME=<path to liblibmeme_string.dll> when the layout differs.
@@ -150,15 +150,15 @@ if(NOT MEMESTRING_RUNTIME)
         # ABI does not match an MSVC consumer anyway.
         set(_mm_candidates
             "${MEMESTRING_ROOT}/../MemeString/build/Release/libmeme_string.dll"
-            "D:/_mego_openlib/MemeString/build/Release/libmeme_string.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../MemeString/build/Release/libmeme_string.dll"
             "${MEMESTRING_ROOT}/liblibmeme_string.dll"
-            "D:/_mego_openlib/MemeString/liblibmeme_string.dll")
+            "${CMAKE_CURRENT_SOURCE_DIR}/../MemeString/liblibmeme_string.dll")
     else()
         set(_mm_candidates
             "${MEMESTRING_ROOT}/liblibmeme_string.dll"
             "${MEMESTRING_ROOT}/../MemeString/liblibmeme_string.dll"
-            "D:/_mego_openlib/MemeString/liblibmeme_string.dll"
-            "D:/_mego_openlib/MemeString/build_verify/liblibmeme_string.dll")
+            "${CMAKE_CURRENT_SOURCE_DIR}/../MemeString/liblibmeme_string.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../MemeString/build_verify/liblibmeme_string.dll")
     endif()
     foreach(candidate IN LISTS _mm_candidates)
         if(EXISTS "${candidate}")
@@ -347,7 +347,6 @@ if(MGHTTP_TLS_MBEDTLS)
     endif()
 endif()
 
-set(MEMESTRING_ROOT "${MGHTTP_DEPS_DIR}/MemeString")
 if(MGHTTP_USE_MEMESTRING)
     if(NOT EXISTS "${MEMESTRING_ROOT}/include/memepp/string.hpp")
         message(FATAL_ERROR "MGHTTP_USE_MEMESTRING=ON but MemeString is missing at ${MEMESTRING_ROOT}")
@@ -369,7 +368,7 @@ if(MGHTTP_ENABLE_GZIP OR MGHTTP_ENABLE_WEBSOCKET_DEFLATE)
     endif()
     if(EXISTS "${ZLIB_LIB_PATH}")
         set(MGHTTP_ZLIB_AVAILABLE ON)
-        message(STATUS "zlib: in-tree ${ZLIB_LIB}")
+        message(STATUS "zlib: in-tree ${ZLIB_LIB_PATH}")
     else()
         find_package(ZLIB QUIET)
         set(MGHTTP_ZLIB_AVAILABLE ${ZLIB_FOUND})
@@ -458,12 +457,23 @@ if(MGHTTP_ENABLE_BROTLI)
 endif()
 
 # Create interface target
+include(GNUInstallDirs)
 add_library(megohttp INTERFACE)
 add_library(MegoHttp::megohttp ALIAS megohttp)
+target_compile_features(megohttp INTERFACE cxx_std_17)
+
+# Export only prefix-relative references to bundled binaries. System targets
+# are recreated by find_dependency in MegoHttpConfig instead.
+function(mghttp_bundle file)
+    get_filename_component(name "${file}" NAME)
+    install(FILES "${file}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    target_link_libraries(megohttp INTERFACE
+        "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/${name}>")
+endfunction()
 
 target_include_directories(megohttp INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 if(MGHTTP_USE_MEMESTRING)
@@ -519,7 +529,16 @@ if(MGHTTP_TLS_MBEDTLS)
         target_include_directories(megohttp INTERFACE
             $<BUILD_INTERFACE:${MBEDTLS_ROOT}/include>)
     endif()
-    target_link_libraries(megohttp INTERFACE ${MGHTTP_MBEDTLS_TARGETS})
+    if(TARGET mbedtls_ext)
+        target_link_libraries(megohttp INTERFACE "$<BUILD_INTERFACE:${MGHTTP_MBEDTLS_TARGETS}>")
+        foreach(lib IN ITEMS MBEDTLS_TLS_LIB MBEDTLS_X509_LIB MBEDTLS_CRYPTO_LIB)
+            mghttp_bundle("${${lib}}")
+        endforeach()
+        install(DIRECTORY "${MBEDTLS_ROOT}/include/" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    else()
+        set(MGHTTP_CONFIG_NEEDS_MBEDTLS ON)
+        target_link_libraries(megohttp INTERFACE ${MGHTTP_MBEDTLS_TARGETS})
+    endif()
     if(MSVC)
         # mbedTLS needs bcrypt for CTR-DRBG entropy
         target_link_libraries(megohttp INTERFACE bcrypt)
@@ -601,7 +620,7 @@ endif()
 
 # Feature test macros
 target_compile_definitions(megohttp INTERFACE
-    MGHTTP_HAS_FEATURE_GZIP=$<BOOL:${MGHTTP_ZLIB_AVAILABLE}>
+    MGHTTP_HAS_FEATURE_GZIP=$<AND:$<BOOL:${MGHTTP_ENABLE_GZIP}>,$<BOOL:${MGHTTP_ZLIB_AVAILABLE}>>
     MGHTTP_HAS_FEATURE_BROTLI=$<BOOL:${MGHTTP_BROTLI_AVAILABLE}>
     MGHTTP_HAS_FEATURE_SSE=$<BOOL:${MGHTTP_ENABLE_SSE}>
     MGHTTP_HAS_FEATURE_WEBSOCKET=$<BOOL:${MGHTTP_ENABLE_WEBSOCKET}>
@@ -613,9 +632,11 @@ target_compile_definitions(megohttp INTERFACE
 # Link dependencies
 if(MGHTTP_BACKEND_LIBUV AND MGHTTP_LIBUV_AVAILABLE)
     if(TARGET libuv::uv)
+        set(MGHTTP_CONFIG_NEEDS_LIBUV ON)
         target_link_libraries(megohttp INTERFACE libuv::uv)
     else()
-        target_link_libraries(megohttp INTERFACE "${LIBUV_LIB}")
+        target_link_libraries(megohttp INTERFACE "$<BUILD_INTERFACE:${LIBUV_LIB}>")
+        mghttp_bundle("${LIBUV_LIB}")
         if(WIN32)
             # libuv's Windows build needs these Win32 libraries.
             target_link_libraries(megohttp INTERFACE
@@ -647,6 +668,7 @@ endif()
 
 if(MGHTTP_BACKEND_ASIO AND MGHTTP_ASIO_AVAILABLE)
     if(TARGET asio::asio)
+        set(MGHTTP_CONFIG_NEEDS_ASIO ON)
         target_link_libraries(megohttp INTERFACE asio::asio)
     else()
         target_include_directories(megohttp INTERFACE
@@ -673,7 +695,8 @@ if(TARGET fmt::fmt)
 else()
     target_include_directories(megohttp INTERFACE
         $<BUILD_INTERFACE:${FMT_ROOT}/include>)
-    target_link_libraries(megohttp INTERFACE "${FMT_LIB}")
+    target_link_libraries(megohttp INTERFACE "$<BUILD_INTERFACE:${FMT_LIB}>")
+    mghttp_bundle("${FMT_LIB}")
 endif()
 
 if(MGHTTP_USE_UVW AND MGHTTP_UVW_AVAILABLE)
@@ -697,8 +720,9 @@ if(MGHTTP_USE_MEMESTRING)
         endif()
         message(STATUS "MemeString runtime: ${MEMESTRING_RUNTIME}")
         message(STATUS "MemeString implib:  ${MEMESTRING_IMPLIB}")
-        target_link_libraries(megohttp INTERFACE "${MEMESTRING_IMPLIB}")
-        target_compile_definitions(megohttp INTERFACE MGHTTP_MEMESTRING_DIR="${MEMESTRING_RUNTIME_DIR}")
+        target_link_libraries(megohttp INTERFACE "$<BUILD_INTERFACE:${MEMESTRING_IMPLIB}>")
+        mghttp_bundle("${MEMESTRING_IMPLIB}")
+        target_compile_definitions(megohttp INTERFACE "$<BUILD_INTERFACE:MGHTTP_MEMESTRING_DIR=\"${MEMESTRING_RUNTIME_DIR}\">")
     elseif(WIN32)
         # Link the DLL directly. Its import library in deps/MemeString/build_verify
         # was produced by a different toolchain build and resolves some symbols to a
@@ -710,9 +734,11 @@ if(MGHTTP_USE_MEMESTRING)
                 "MemeString runtime DLL not found. Pass -DMEMESTRING_RUNTIME=<path>.")
         endif()
         message(STATUS "MemeString runtime: ${MEMESTRING_RUNTIME}")
-        target_link_libraries(megohttp INTERFACE "${MEMESTRING_RUNTIME}")
+        target_link_libraries(megohttp INTERFACE "$<BUILD_INTERFACE:${MEMESTRING_RUNTIME}>")
+        get_filename_component(_mm_dll "${MEMESTRING_RUNTIME}" NAME)
+        target_link_libraries(megohttp INTERFACE "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_BINDIR}/${_mm_dll}>")
         get_filename_component(MEMESTRING_RUNTIME_DIR "${MEMESTRING_RUNTIME}" DIRECTORY)
-        target_compile_definitions(megohttp INTERFACE MGHTTP_MEMESTRING_DIR="${MEMESTRING_RUNTIME_DIR}")
+        target_compile_definitions(megohttp INTERFACE "$<BUILD_INTERFACE:MGHTTP_MEMESTRING_DIR=\"${MEMESTRING_RUNTIME_DIR}\">")
     else()
         # Non-Windows: link the shared library built by MemeString itself.
         # -DMEMESTRING_RUNTIME=<libmeme_string.so|.dylib> overrides the search.
@@ -734,7 +760,8 @@ if(MGHTTP_USE_MEMESTRING)
                 "-DMEMESTRING_RUNTIME=<path to libmeme_string.so/.dylib>.")
         endif()
         message(STATUS "MemeString runtime: ${MEMESTRING_RUNTIME}")
-        target_link_libraries(megohttp INTERFACE "${MEMESTRING_RUNTIME}")
+        target_link_libraries(megohttp INTERFACE "$<BUILD_INTERFACE:${MEMESTRING_RUNTIME}>")
+        mghttp_bundle("${MEMESTRING_RUNTIME}")
     endif()
 endif()
 
@@ -814,22 +841,23 @@ if((MGHTTP_ENABLE_GZIP OR MGHTTP_ENABLE_WEBSOCKET_DEFLATE) AND MGHTTP_ZLIB_AVAIL
             $<BUILD_INTERFACE:${ZLIB_ROOT}/${MGHTTP_DEP_BUILD}>)
         target_link_libraries(megohttp INTERFACE
             "$<BUILD_INTERFACE:${ZLIB_LIB_PATH}>")
+        mghttp_bundle("${ZLIB_LIB_PATH}")
     endif()
 endif()
 
 if(MGHTTP_ENABLE_BROTLI AND MGHTTP_BROTLI_AVAILABLE AND TARGET Brotli::Decoder)
-    # BUILD_INTERFACE only: the imported target exists in this build tree, but
-    # install(EXPORT) would otherwise write "Brotli::Decoder" / mghttp_brotli*
-    # into the installed interface, where the consumer has no such target and
-    # find_package fails at generate time. The installed package therefore does
-    # not link brotli; a consumer that uses coding must link it itself (same
-    # non-hermetic policy as zlib, libuv and fmt).
-    target_link_libraries(megohttp INTERFACE $<BUILD_INTERFACE:Brotli::Decoder>)
-endif()
-
-if(MGHTTP_ENABLE_BROTLI AND MGHTTP_BROTLI_ENCODER_AVAILABLE AND MGHTTP_BROTLI_ENCODER_TARGET)
-    target_link_libraries(megohttp INTERFACE
-        $<BUILD_INTERFACE:${MGHTTP_BROTLI_ENCODER_TARGET}>)
+    if(TARGET mghttp_brotli)
+        target_link_libraries(megohttp INTERFACE $<BUILD_INTERFACE:Brotli::Decoder>)
+        mghttp_bundle("${BROTLI_LIB}")
+        if(MGHTTP_BROTLI_ENCODER_AVAILABLE)
+            target_link_libraries(megohttp INTERFACE $<BUILD_INTERFACE:${MGHTTP_BROTLI_ENCODER_TARGET}>)
+            mghttp_bundle("${BROTLI_ENC}")
+        endif()
+        mghttp_bundle("${BROTLI_COMMON}")
+    else()
+        set(MGHTTP_CONFIG_NEEDS_BROTLI ON)
+        target_link_libraries(megohttp INTERFACE Brotli::Decoder ${MGHTTP_BROTLI_ENCODER_TARGET})
+    endif()
 endif()
 
 # Tests
@@ -876,6 +904,7 @@ configure_package_config_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/MegoHttpConfig.cmake.in"
     "${CMAKE_CURRENT_BINARY_DIR}/MegoHttpConfig.cmake.in2"
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MegoHttp
+    PATH_VARS CMAKE_INSTALL_BINDIR
 )
 
 # The in2 file still has @MGHTTP_...@ placeholders; resolve them here.
@@ -903,21 +932,7 @@ install(DIRECTORY "${LIBUV_ROOT}/include/"       DESTINATION ${CMAKE_INSTALL_INC
 install(DIRECTORY "${ASIO_ROOT}/asio/include/"   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} OPTIONAL)
 install(DIRECTORY "${FMT_ROOT}/include/"         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} OPTIONAL)
 install(DIRECTORY "${UVW_ROOT}/src/"             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} OPTIONAL)
-# Install the static libraries the exported interface links against, so an
-# installed package is self-contained rather than pointing back into deps/.
-if(MGHTTP_FMT_AVAILABLE)
-    install(FILES "${FMT_LIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR} OPTIONAL)
-endif()
-if(MGHTTP_BACKEND_LIBUV AND MGHTTP_LIBUV_AVAILABLE)
-    install(FILES "${LIBUV_LIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR} OPTIONAL)
-endif()
-if(MGHTTP_USE_MEMESTRING)
-    # The import library only exists for an MSVC-style toolchain; on Linux/macOS
-    # MEMESTRING_IMPLIB is empty, and `install(FILES "")` is a hard configure
-    # error ("install FILES given directory "" to install").
-    if(MEMESTRING_IMPLIB)
-        install(FILES "${MEMESTRING_IMPLIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR})
-    endif()
+if(MGHTTP_USE_MEMESTRING AND WIN32)
     if(MEMESTRING_RUNTIME)
         install(FILES "${MEMESTRING_RUNTIME}" DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
@@ -927,7 +942,7 @@ endif()
 # the feature is compiled in: content_decoder_impl.hpp includes
 # <brotli/decode.h>. Without them an installed consumer fails at compile time,
 # exactly like the missing zconf.h did.
-if(MGHTTP_ENABLE_BROTLI AND MGHTTP_BROTLI_AVAILABLE)
+if(TARGET mghttp_brotli)
     install(DIRECTORY "${BROTLI_ROOT}/c/include/" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 endif()
 

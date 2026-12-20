@@ -42,14 +42,16 @@ struct AcquireResult {
 };
 
 AcquireResult acquire_sync(ConnectionPool& pool, const PoolKey& k) {
-    AcquireResult out;
-    pool.acquire(k, [&out](Result<PooledConnection> r) {
+    // A queued callback can outlive this function even without copy elision.
+    auto result = std::make_shared<AcquireResult>();
+    pool.acquire(k, [result](Result<PooledConnection> r) {
+        auto& out = *result;
         out.called = true;
         out.ok = static_cast<bool>(r);
         if (!r) out.code = r.error().code();
         else { out.generation = r.value().generation; out.stream = r.value().stream; }
     });
-    return out;
+    return *result;
 }
 
 PoolKey key_for(const char* host, uint16_t port) {
@@ -158,7 +160,12 @@ TEST_CASE("per-origin limit prevents extra connections to the same host",
     CHECK(pool.busy_count() == 1);
 
     // Second acquire to the same key cannot take a slot -> queues.
-    auto r2 = acquire_sync(pool, k);
+    AcquireResult r2;
+    pool.acquire(k, [&r2](Result<PooledConnection> r) {
+        r2.called = true;
+        r2.ok = static_cast<bool>(r);
+        if (r) r2.stream = r.value().stream;
+    });
     CHECK(!r2.called);
     CHECK(pool.waiting_count() == 1);
 
@@ -170,9 +177,9 @@ TEST_CASE("per-origin limit prevents extra connections to the same host",
 
     // serve_waiters runs synchronously inside put(): the waiter is served.
     CHECK(pool.waiting_count() == 0);
-    // The waiter got the newly-returned slot (NotFound: open a new one).
-    // busy_count is still 1 because the new put took the slot that the first
-    // acquire had reserved.
+    CHECK(r2.called);
+    CHECK(r2.ok);
+    CHECK(r2.stream);
     CHECK(pool.busy_count() == 1);
 }
 
@@ -311,16 +318,38 @@ TEST_CASE("idle connections are swept when they exceed idle_timeout",
     pool.put(std::move(pc), true);
     CHECK(pool.idle_count() == 1);
 
-    // Brand new (put() sets idle_since to now).
-    auto now = std::chrono::steady_clock::now();
-    CHECK(pool.sweep_idle(now) == 0);
-
-    // Simulate the server closing it while idle.
-    stream->async_close(nullptr);
-    // Sweep should find the dead one via the !usable() check.
-    now = std::chrono::steady_clock::now();
-    CHECK(pool.sweep_idle(now) == 1);
+    const auto now = ex->now();
+    CHECK(pool.sweep_idle(now + std::chrono::seconds(9)) == 0);
+    CHECK(pool.sweep_idle(now + po.idle_timeout) == 1);
+    CHECK_FALSE(stream->is_open());
     CHECK(pool.idle_count() == 0);
+}
+
+TEST_CASE("expiring idle connections preserves busy leases and wakes waiters", "[connection_pool]") {
+    auto ex = std::make_shared<NullExecutor>();
+    PoolOptions opts;
+    opts.max_total_connections = 2;
+    opts.max_connections_per_origin = 2;
+    opts.max_waiting = 1;
+    opts.idle_timeout = std::chrono::seconds(10);
+    ConnectionPool pool(ex, opts);
+    auto a = key_for("a.test", 80);
+    auto b = key_for("b.test", 80);
+    auto busy = a;
+    SECTION("same key") {}
+    SECTION("different key") { busy = b; }
+    pool.acquire(busy, [](auto) {});
+    pool.acquire(a, [](auto) {});
+    PooledConnection pc;
+    pc.key = a;
+    pc.stream = std::make_shared<DummyStream>();
+    pool.put(std::move(pc), true);
+    bool woke = false;
+    pool.acquire(b, [&](auto r) { woke = !r && r.error().code() == ErrorCode::NotFound; });
+    REQUIRE_FALSE(woke);
+    CHECK(pool.sweep_idle(ex->now() + opts.idle_timeout) == 1);
+    CHECK(woke);
+    CHECK(pool.busy_count() == 2);
 }
 
 // ---- Dead idle connections removed on acquire -------------------------------

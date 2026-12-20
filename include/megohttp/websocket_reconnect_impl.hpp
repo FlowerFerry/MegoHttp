@@ -289,8 +289,11 @@ namespace megohttp {
         // Budget decay: a connection that stayed up long enough decays the
         // failure count; a short-lived one does not, which is what stops a
         // flapping server from retrying forever.
-        if (ever_connected_) {
-            const Duration lifetime = now() - connected_at_;
+        if (connected_at_) {
+            // Consume this handshake once. Provider failures during backoff
+            // have no connection lifetime and cannot earn further decay.
+            const Duration lifetime = now() - *connected_at_;
+            connected_at_.reset();
             if (ws_reconnect_detail::was_stable(policy_, lifetime)) {
                 attempts_.store(ws_reconnect_detail::decay_failures(
                     policy_, attempts_.load()));
@@ -391,16 +394,20 @@ namespace megohttp {
         }
     }
 
-    inline void ReconnectingWebSocket::finish_session_clean() {
+    inline void ReconnectingWebSocket::close(uint16_t code, const string& reason) {
+        // Claim the terminal once, before close() can synchronously re-enter
+        // via the physical session's close callback.
         if (stopped_.exchange(true)) return;
         reconnecting_.store(false);
 
+        std::shared_ptr<WebSocketSession> s;
         {
             std::lock_guard<std::mutex> lk(session_mutex_);
-            if (session_) {
-                session_->terminate();
-                session_.reset();
-            }
+            s = std::move(session_);
+        }
+        if (s) {
+            if (s->is_open()) s->close(code, reason);
+            else s->terminate();
         }
 
         SessionEndCallback cb;
@@ -585,22 +592,6 @@ namespace megohttp {
             s = session_;
         }
         return s && s->is_receive_paused();
-    }
-
-    inline void ReconnectingWebSocket::close(uint16_t code, const string& reason) {
-        // Mark stopped FIRST: the close callback must not be mistaken for a
-        // peer-initiated drop and trigger a reconnect.
-        if (stopped_.exchange(true)) return;
-        reconnecting_.store(false);
-
-        std::shared_ptr<WebSocketSession> s;
-        {
-            std::lock_guard<std::mutex> lk(session_mutex_);
-            s = session_;
-        }
-        if (s) s->close(code, reason);
-
-        finish_session_clean();
     }
 
     inline void ReconnectingWebSocket::terminate() {

@@ -87,10 +87,9 @@ inline std::string fixture_path(const char* name) {
 // a protocol-version refusal (alert record immediately followed by FIN) was
 // then reported as ConnectionClosed instead of TlsProtocolVersionUnsupported.
 //
-// Socket state lives in a shared Core so a queued completion never keeps the
-// stream object itself alive: otherwise the last reference could be dropped on
-// the loop thread, where ~PlainSocketStream would join its own thread and throw
-// std::system_error from the destructor.
+// Keep the socket and event queue alive until the loop and all pending
+// blocking reads have returned. A callback may release the last stream
+// reference on the loop itself.
 class PlainSocketStream : public megohttp::AsyncByteStream,
                           public std::enable_shared_from_this<PlainSocketStream> {
     struct Core {
@@ -100,15 +99,50 @@ class PlainSocketStream : public megohttp::AsyncByteStream,
         int sock{-1};
 #endif
         std::atomic<bool> open{false};
-        ~Core() { close(); }
-        void close() {
-            if (!open.exchange(false)) return;
+        ~Core() {
 #if defined(_WIN32)
-            ::closesocket(sock);
+            if (sock != INVALID_SOCKET) ::closesocket(sock);
 #else
-            ::close(sock);
+            if (sock >= 0) ::close(sock);
 #endif
         }
+        void close() {
+            // Wake recv now, but never release a handle still in use by recv.
+            if (!open.exchange(false)) return;
+#if defined(_WIN32)
+            ::shutdown(sock, SD_BOTH);
+#else
+            ::shutdown(sock, SHUT_RDWR);
+#endif
+        }
+
+        void post(std::function<void()> fn) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stop_) return;
+                tasks_.push_back(std::move(fn));
+            }
+            cv_.notify_one();
+        }
+
+        void run() {
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
+                    if (stop_ && tasks_.empty()) return;
+                    fn = std::move(tasks_.front());
+                    tasks_.pop_front();
+                }
+                fn();
+            }
+        }
+
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        std::deque<std::function<void()>> tasks_;
+        bool stop_{false};
     };
 
 public:
@@ -116,10 +150,10 @@ public:
 
     ~PlainSocketStream() override {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
+            std::lock_guard<std::mutex> lock(core_->mutex_);
+            core_->stop_ = true;
         }
-        cv_.notify_all();
+        core_->cv_.notify_all();
         core_->close();
         // Never join from the loop thread itself: that throws std::system_error.
         if (worker_.joinable()) {
@@ -158,7 +192,7 @@ public:
         ::setsockopt(core_->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 #endif
         core_->open = true;
-        worker_ = std::thread([this] { run(); });
+        worker_ = std::thread([core = core_] { core->run(); });
         return true;
     }
 
@@ -166,12 +200,11 @@ public:
 
     void async_read_some(ReadCallback cb) override {
         auto core = core_;
-        auto self = shared_from_this();
-        std::thread([core, self, cb] {
+        std::thread([core, cb] {
             std::vector<uint8_t> buf(16 * 1024);
             int n = ::recv(core->sock, reinterpret_cast<char*>(buf.data()),
                            static_cast<int>(buf.size()), 0);
-            self->post([core, cb, buf = std::move(buf), n] {
+            core->post([core, cb, buf = std::move(buf), n] {
                 if (n <= 0) {
                     core->open = false;
                     cb(megohttp::Result<megohttp::string_view>{megohttp::string_view{}});
@@ -216,36 +249,11 @@ public:
 
     // Runs `fn` on the fixture's loop thread. The test thread uses this to issue
     // stream calls from the thread that receives the completions.
-    void post(std::function<void()> fn) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_) return;
-            tasks_.push_back(std::move(fn));
-        }
-        cv_.notify_one();
-    }
+    void post(std::function<void()> fn) { core_->post(std::move(fn)); }
 
 private:
-    void run() {
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
-                if (stop_ && tasks_.empty()) return;
-                fn = std::move(tasks_.front());
-                tasks_.pop_front();
-            }
-            fn();
-        }
-    }
-
     std::shared_ptr<Core> core_;
     std::thread worker_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::deque<std::function<void()>> tasks_;
-    bool stop_{false};
 };
 
 // Runs tls_test_server.py and reads "READY <pid> <port>" from its stdout.
@@ -358,7 +366,6 @@ inline TlsHarness handshake(const megohttp::TlsConfig& cfg, uint16_t port,
     auto tls = megohttp::make_tls_stream(raw, cfg);
     raw->post([out, tls] {
         tls->start([out, tls](megohttp::VoidResult r) {
-            out->called = true;
             out->ok = static_cast<bool>(r);
             if (!r) {
                 out->code = static_cast<int>(r.error().code());
@@ -369,6 +376,7 @@ inline TlsHarness handshake(const megohttp::TlsConfig& cfg, uint16_t port,
                 out->protocol.assign(proto.data(), static_cast<size_t>(proto.size()));
                 out->alpn.assign(alpn_s.data(), static_cast<size_t>(alpn_s.size()));
             }
+            out->called = true;
         });
     });
     wait_until([&] { return out->called.load(); });

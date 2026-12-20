@@ -60,9 +60,9 @@ namespace megohttp {
         Duration connect_timeout{std::chrono::seconds(10)};
         TlsConfig tls;                      // CA, client cert, verify settings
 
-        // Whether this endpoint accepts NXDOMAIN and NODATA as valid answers
-        // (RFC 7858 §4.1). A strict-mode endpoint that refuses to cache NXDOMAIN
-        // would set this false, but the default follows the RFC.
+        // Allow caching authoritative NXDOMAIN/NODATA answers with a valid
+        // SOA TTL. False disables negative caching for this resolver. Both
+        // settings report DnsNameNotFound/DnsNoData to the caller.
         bool accept_no_data{true};
 
         // Bootstrap mode (task book 9-A.4). When false (default, strict mode),
@@ -99,6 +99,9 @@ namespace megohttp {
         const char* name() const noexcept override { return "dot"; }
 
     private:
+#if defined(MGHTTP_INTERNAL_TESTING) && MGHTTP_INTERNAL_TESTING
+        friend struct DotResolverTestPeer;
+#endif
         class Connection;   // forward declaration
 
         // One outstanding query.
@@ -111,7 +114,7 @@ namespace megohttp {
             ::megohttp::dns::RecordType qtype;
             Callback cb;
             std::shared_ptr<CancelState> cancel;
-            std::shared_ptr<Query> self;  // kept alive while upstream is running
+
             // Set once the framed query has been handed to the stream. Without
             // this, a second lookup on an already-open connection would re-send
             // every pending query, including ones already in flight.
