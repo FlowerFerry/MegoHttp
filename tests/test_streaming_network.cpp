@@ -214,11 +214,20 @@ private:
                        static_cast<int>(r.body.size() - prefix), 0);
             }
         } else if (r.split_body && !r.body.empty()) {
-            const size_t cut = r.body.size() / 2;
-            ::send(c, resp.data(), static_cast<int>(resp.size() - r.body.size() + cut), 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            ::send(c, resp.data() + (resp.size() - r.body.size()) + cut,
-                   static_cast<int>(r.body.size() - cut), 0);
+            // A short send of a large half must not truncate the test response.
+            size_t sent = 0;
+            auto send_until = [&](size_t end) {
+                while (sent < end) {
+                    const auto n = ::send(c, resp.data() + sent, static_cast<int>(end - sent), 0);
+                    if (n <= 0) return false;
+                    sent += static_cast<size_t>(n);
+                }
+                return true;
+            };
+            if (send_until(resp.size() - r.body.size() + r.body.size() / 2)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                send_until(resp.size());
+            }
         } else {
             ::send(c, resp.data(), static_cast<int>(resp.size()), 0);
         }
@@ -329,6 +338,39 @@ TEST_CASE("a buffered upload keeps Content-Length and is not chunked",
     CHECK(head_has(head, "content-length", "14"));
     CHECK_FALSE(head_contains(head, "transfer-encoding"));
     CHECK(srv.received_body() == "exactly twelve");
+}
+
+TEST_CASE("a gap in a large response is not EOF", "[streaming][network][zero-read]") {
+    // Drain several 16 KiB reads before the server sends the second half.
+    // With close framing, a spurious EOF can silently succeed with a short body.
+    const std::string body = std::string(64 * 1024, 'a') + std::string(64 * 1024, 'b');
+    ScriptedServer::Response resp;
+    resp.split_body = true;
+    resp.body = body;
+    SECTION("Content-Length") {
+        resp.head = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) +
+                    "\r\n\r\n";
+    }
+    SECTION("close-delimited") {
+        resp.head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    }
+    SECTION("chunked") {
+        resp.head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        resp.body = "20000\r\n" + body + "\r\n0\r\n\r\n";  // one 128 KiB chunk
+    }
+
+    ScriptedServer srv;
+    REQUIRE(srv.start());
+    srv.set_response(std::move(resp));
+    ClientOptions opts;
+    opts.total_timeout = std::chrono::seconds(5);
+    Client client(opts);
+    auto r = client.get_sync(to_owning(url_for(srv.port())));
+    REQUIRE(r);
+    CHECK(r.value().head().status_code == 200);
+    const auto& bytes = r.value().body_bytes();
+    REQUIRE(bytes.size() == body.size());
+    CHECK(std::memcmp(bytes.data(), body.data(), body.size()) == 0);
 }
 
 // ---------------------------------------------------------------------------
