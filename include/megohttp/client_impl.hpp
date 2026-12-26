@@ -2978,6 +2978,7 @@ namespace megohttp {
                 s->phase = s->proxy.is_set() ? detail::RequestPhase::ProxyConnect
                                              : detail::RequestPhase::Connect;
                 ConnectOptions copts;
+                copts.preference = s->options.family_preference;
                 // The race arms its OWN deadline, so hand it what is LEFT of the
                 // connection stage rather than the configured timeout again. A
                 // fresh budget here would let DNS + TCP together exceed
@@ -3832,6 +3833,7 @@ namespace megohttp {
                     return;
                 }
                 ConnectOptions copts;
+                copts.preference = impl->options.family_preference;
                 copts.connect_timeout = impl->options.connect_timeout;
                 connect_race(exe, std::move(resolved.value()), copts,
                              [impl, secure, u, done, host, port, use_proxy, proxy,

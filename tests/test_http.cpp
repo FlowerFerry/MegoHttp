@@ -151,6 +151,83 @@ TEST_CASE("trailers", "[http]") {
     CHECK(c.complete_count == 1);
 }
 
+TEST_CASE("chunked line boundaries survive fragmented input", "[http][chunk-lines]") {
+    const std::string head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    SECTION("every split through extensions, data delimiters and trailers") {
+        const std::string wire = head + "1;k=v\r\nx\r\n0;end\r\nX-T: done\r\n\r\nNEXT";
+        const auto* data = reinterpret_cast<const uint8_t*>(wire.data());
+        for (size_t cut = head.size(); cut < wire.size() - 4; ++cut) {
+            CAPTURE(cut);
+            Collector c; ResponseParser p(c);
+            REQUIRE(p.feed(data, cut));
+            CHECK_FALSE(c.got_trailers);
+            CHECK(c.complete_count == 0);
+            REQUIRE(p.feed(data + cut, wire.size() - cut));
+            CHECK(c.body == "x");
+            CHECK(c.body_calls == 1);
+            CHECK_FALSE(c.head.headers.contains("X-T"));
+            const auto value = c.trailers.get("X-T");
+            REQUIRE(value.has_value());
+            CHECK(*value == string_view("done"));
+            CHECK(c.complete_count == 1);
+            CHECK(p.leftover_offset() == 4);
+        }
+    }
+
+    SECTION("the pending CR counts towards each line limit") {
+        const std::string size_line = "1;ext=ok";
+        const std::string value(16000, 'a');
+        const std::string trailer = "X-T: " + value;
+        const std::string wire = head + size_line + "\r\nx\r\n0\r\n" + trailer + "\r\n\r\n";
+        ParserLimits limits;
+        limits.max_chunk_line_length = size_line.size() + 1;
+        limits.max_header_field_size = trailer.size() + 1;
+        SECTION("long trailer at the limit") {
+            for (size_t step : {0, 1}) {
+                CAPTURE(step);
+                Collector c; ResponseParser p(c, limits);
+                REQUIRE(feed_split(p, wire, step));
+                const auto actual = c.trailers.get("X-T");
+                REQUIRE(actual.has_value());
+                REQUIRE(actual->size() == value.size());
+                CHECK(std::memcmp(actual->data(), value.data(), value.size()) == 0);
+                CHECK(c.complete_count == 1);
+            }
+        }
+        SECTION("one byte over the limit") {
+            for (bool chunk : {true, false}) {
+                CAPTURE(chunk);
+                auto shorter = limits;
+                if (chunk) --shorter.max_chunk_line_length;
+                else --shorter.max_header_field_size;
+                Collector c; ResponseParser p(c, shorter);
+                auto r = feed_split(p, wire, 1);
+                REQUIRE(r.has_error());
+                CHECK(r.error().code() == (chunk ? ErrorCode::HttpChunkError
+                                                 : ErrorCode::HttpTrailerError));
+                CHECK(r.error().phase() == ErrorPhase::Receive);
+                CHECK_FALSE(c.got_trailers);
+                CHECK(c.complete_count == 0);
+            }
+        }
+    }
+
+    SECTION("a bare LF at the end of a feed is rejected on the next byte") {
+        for (bool trailer : {false, true}) {
+            CAPTURE(trailer);
+            Collector c; ResponseParser p(c);
+            REQUIRE(feed_split(p, head + (trailer ? "0\r\nX-T: bad\n" : "1\n"), 0));
+            auto r = feed_split(p, "x", 0);
+            REQUIRE(r.has_error());
+            CHECK(r.error().code() == (trailer ? ErrorCode::HttpTrailerError
+                                               : ErrorCode::HttpChunkError));
+            CHECK(r.error().phase() == ErrorPhase::Receive);
+            CHECK(c.complete_count == 0);
+        }
+    }
+}
+
 TEST_CASE("no body semantics", "[http]") {
     // 204 must not have a body even with Content-Length present
     {

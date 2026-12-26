@@ -52,25 +52,36 @@ static bool wait_until(F pred, int max_ms = 5000) {
 // A tiny blocking HTTP/1.1 server that always returns a 200 with a known body.
 class TinyHttpServer {
 public:
-    bool start() {
+    bool start(int family = AF_INET, uint16_t port = 0) {
 #if defined(_WIN32)
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-        sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        sock_ = ::socket(family, SOCK_STREAM, 0);
         if (sock_ == INVALID_SOCKET) return false;
         int one = 1;
         setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR,
                    reinterpret_cast<const char*>(&one), sizeof one);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        if (::bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return false;
+        if (family == AF_INET6) {
+            sockaddr_in6 addr{};
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr = in6addr_loopback;
+            addr.sin6_port = htons(port);
+            if (::bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return false;
+            socklen_t len = sizeof addr;
+            if (::getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return false;
+            port_ = ntohs(addr.sin6_port);
+        } else {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(port);
+            if (::bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return false;
+            socklen_t len = sizeof addr;
+            if (::getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return false;
+            port_ = ntohs(addr.sin_port);
+        }
         if (::listen(sock_, 8) != 0) return false;
-        socklen_t len = sizeof addr;
-        if (::getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return false;
-        port_ = ntohs(addr.sin_port);
         thread_ = std::thread([this] { serve(); });
         return true;
     }
@@ -94,9 +105,9 @@ public:
             ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
-            sock_ = INVALID_SOCKET;
         }
         if (thread_.joinable()) thread_.join();
+        sock_ = INVALID_SOCKET;
     }
 
     ~TinyHttpServer() { stop(); }
@@ -105,10 +116,9 @@ private:
     void serve() {
         for (;;) {
             if (stop_.load()) return;
-            sockaddr_in peer{};
-            socklen_t plen = sizeof peer;
-            auto c = ::accept(sock_, reinterpret_cast<sockaddr*>(&peer), &plen);
+            auto c = ::accept(sock_, nullptr, nullptr);
             if (c == INVALID_SOCKET) return;
+            ++accepted_;
             // Read the request head, then Content-Length bytes of body. Record what
             // actually arrived so a test can assert the body was sent.
             char buf[8192];
@@ -163,7 +173,7 @@ private:
                 "Connection: close\r\n"
                 "\r\n"
                 "Hello from TinyHttpServer";
-            ::send(c, resp, static_cast<int>(std::strlen(resp)), 0);
+            if (head_complete) ::send(c, resp, static_cast<int>(std::strlen(resp)), 0);
 #if defined(_WIN32)
             closesocket(c);
 #else
@@ -182,8 +192,10 @@ private:
     std::atomic<bool> stop_{false};
     std::thread thread_;
     std::atomic<size_t> body_seen_{0};
+    std::atomic<int> accepted_{0};
 
 public:
+    int accepted() const noexcept { return accepted_.load(); }
     size_t body_seen() const noexcept { return body_seen_.load(); }
 
     // The first line the server received, captured so a test can assert on the
@@ -1271,6 +1283,100 @@ TEST_CASE("ClientOptions carries the family preference through", "[client][famil
     o.family_preference = ConnectOptions::FamilyPreference::PreferIPv4;
     REQUIRE(o.family_preference == ConnectOptions::FamilyPreference::PreferIPv4);
     REQUIRE(o.validate());
+}
+
+TEST_CASE("Client dials the preferred address family and retains the fallback",
+          "[client][family][family-race]") {
+    // Both loopbacks use the same port. Observe the actual TCP connections and
+    // request lines, without putting a timing threshold on the 250 ms stagger.
+    TinyHttpServer v4, v6;
+    REQUIRE(v4.start());
+    const auto port = v4.port();
+    if (!v6.start(AF_INET6, port)) SKIP("IPv6 loopback unavailable on the same port");
+
+    using Pref = ConnectOptions::FamilyPreference;
+    ClientOptions opts;
+    opts.total_timeout = std::chrono::seconds(5);
+    bool expect_v4 = false;
+#if MEGOHTTP_HAS_WEBSOCKET
+    bool upgrade = false;
+#endif
+    SECTION("default prefers IPv6") {}
+    SECTION("explicit IPv6") {
+        opts.family_preference = Pref::PreferIPv6;
+    }
+    SECTION("explicit IPv4") {
+        opts.family_preference = Pref::PreferIPv4;
+        expect_v4 = true;
+    }
+    SECTION("the proxy hop honors IPv4 and preserves the target") {
+        opts.family_preference = Pref::PreferIPv4;
+        expect_v4 = true;
+        opts.proxy.proxy.type = ProxyType::Http;
+        opts.proxy.proxy.host = string("proxy.test");
+        opts.proxy.proxy.port = port;
+    }
+    SECTION("IPv4 unavailable") {
+        opts.family_preference = Pref::PreferIPv4;
+        v4.stop();
+    }
+    SECTION("IPv6 unavailable") {
+        opts.family_preference = Pref::PreferIPv6;
+        v6.stop();
+        expect_v4 = true;
+    }
+#if MEGOHTTP_HAS_WEBSOCKET
+    SECTION("the separate WebSocket dialer also honors IPv4") {
+        opts.family_preference = Pref::PreferIPv4;
+        expect_v4 = true;
+        upgrade = true;
+    }
+#endif
+
+    auto addresses = parse_ip_literal("127.0.0.1", port);
+    auto ipv6 = parse_ip_literal("::1", port);
+    REQUIRE(addresses.size() == 1);
+    REQUIRE(ipv6.size() == 1);
+    addresses.push_back(ipv6.front());
+    opts.executor = detail::make_default_executor();
+    REQUIRE(opts.executor);
+    opts.resolver = std::make_shared<StaticResolver>(opts.executor, std::move(addresses));
+    Client client(opts);
+#if MEGOHTTP_HAS_WEBSOCKET
+    if (upgrade) {
+        // The server deliberately returns 200 to the upgrade. A single attempt
+        // is enough to observe which peer received the handshake.
+        auto ended = std::make_shared<std::atomic<bool>>(false);
+        WebSocketReconnectPolicy policy;
+        policy.enabled = false;
+        const auto url = format("ws://family.test:{}/family", port);
+        auto ws = client.open_websocket(to_view(url), {}, policy);
+        ws->on_session_end([ended](const Error*) { ended->store(true); });
+        CHECK(wait_until([&] { return ended->load(); }));
+        ws->terminate();
+    } else
+#endif
+    {
+        auto result = client.get_sync(opts.proxy.proxy.is_set()
+            ? string("http://family.test:8080/family")
+            : format("http://family.test:{}/family", port));
+        CHECK(result.has_value());
+        if (result) CHECK(result.value().head().status_code == 200);
+    }
+    client.shutdown();
+    detail::shutdown_executor(opts.executor);
+    v4.stop();
+    v6.stop();
+    // The stagger can expire while the loop is descheduled. A losing TCP
+    // connection is allowed, but only the winner may receive the request.
+    const auto& winner = expect_v4 ? v4 : v6;
+    const auto& other = expect_v4 ? v6 : v4;
+    CAPTURE(expect_v4, v4.accepted(), v6.accepted());
+    CHECK(winner.accepted() == 1);
+    CHECK(other.accepted() <= 1);
+    CHECK(other.request_line().empty());
+    CHECK(winner.request_line() == (opts.proxy.proxy.is_set()
+        ? "GET http://family.test:8080/family HTTP/1.1" : "GET /family HTTP/1.1"));
 }
 
 
