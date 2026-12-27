@@ -34,6 +34,15 @@ Url make_url(const char* scheme, const char* host, const char* path = "/") {
     return u;
 }
 
+// Exercise lookup with many unrelated buckets, even in tests that need
+// just one or two matching cookies.
+void add_unrelated_domains(CookieJar& jar) {
+    for (int i = 0; i < 128; ++i) {
+        const auto host = "other" + std::to_string(i) + ".example.org";
+        REQUIRE(jar.set_from_header(make_url("https", host.c_str()), view("other=x")));
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -299,6 +308,87 @@ TEST_CASE("a cookie with Domain reaches subdomains", "[cookie][jar]") {
     // A sibling domain is a different site.
     CHECK(jar.cookie_header(make_url("http", "example.org")).empty());
     CHECK(jar.cookie_header(make_url("http", "notexample.com")).empty());
+}
+
+TEST_CASE("cookie lookup merges only matching hosts and parents in send order",
+          "[cookie][jar][cookie-lookup]") {
+    CookieJar jar;
+    add_unrelated_domains(jar);
+    const Url target = make_url("https", "a.sub.example.com", "/app/page");
+    CHECK(jar.get(target).empty());
+    REQUIRE(jar.set_from_header(make_url("https", "example.com"), view("private=x")));
+    REQUIRE(jar.set_from_header(target, view("root=1; Domain=.Example.COM; Path=/")));
+    REQUIRE(jar.set_from_header(target, view("local=2; Path=/")));
+    REQUIRE(jar.set_from_header(target, view("mid=3; Domain=sub.example.com; Path=/")));
+    REQUIRE(jar.set_from_header(target, view("deep=4; Domain=example.com; Path=/app; Secure")));
+
+    // The longer path wins, then creation order across all three buckets.
+    CHECK(s(jar.cookie_header(target)) == "deep=4; root=1; local=2; mid=3");
+    CHECK(s(jar.cookie_header(make_url("http", "a.sub.example.com", "/app"))) ==
+          "root=1; local=2; mid=3");
+    CHECK(s(jar.cookie_header(make_url("https", "A.SUB.EXAMPLE.COM", "/application"))) ==
+          "root=1; local=2; mid=3");
+    CHECK(s(jar.cookie_header(make_url("https", "b.sub.example.com"))) == "root=1; mid=3");
+    CHECK(jar.cookie_header(make_url("https", "notexample.com")).empty());
+}
+
+TEST_CASE("cookie lookup preserves the identity of directly supplied domain keys",
+          "[cookie][jar][cookie-lookup]") {
+    CookieJar jar;
+    add_unrelated_domains(jar);
+    const Url host = make_url("https", "A.Example.COM");
+    const Url lower = make_url("https", "a.example.com");
+    SECTION("mixed-case host-only key") {
+        REQUIRE(jar.set_from_header(host, view("local=1")));
+        CHECK(s(jar.cookie_header(lower)) == "local=1");
+    }
+
+    // set() accepts caller-supplied spellings. Matching ignores case and
+    // a leading dot, but replacement and deletion use the original key.
+    for (const char* spelling : {".example.com", "ExAmPlE.COM"}) {
+        DYNAMIC_SECTION("caller-supplied domain " << spelling) {
+            SetCookie raw;
+            raw.name = sv("id");
+            raw.value = sv("first");
+            raw.domain = sv(spelling);
+            // Deleting a missing key must not hide a later write to it.
+            raw.is_deletion = true;
+            REQUIRE(jar.set(lower, raw));
+            CHECK(jar.get(lower).empty());
+            raw.is_deletion = false;
+            REQUIRE(jar.set(lower, raw));
+            REQUIRE(jar.set_from_header(lower, view("id=second; Domain=example.com")));
+            raw.value = sv("new");
+            REQUIRE(jar.set(lower, raw));
+            CHECK(s(jar.cookie_header(lower)) == "id=new; id=second");
+            raw.is_deletion = true;
+            REQUIRE(jar.set(lower, raw));
+            CHECK(s(jar.cookie_header(lower)) == "id=second");
+        }
+    }
+}
+
+TEST_CASE("cookie lookup keeps literal hosts isolated and reloads long parent domains",
+          "[cookie][jar][cookie-lookup]") {
+    CookieJar jar;
+    add_unrelated_domains(jar);
+    const Url ip = make_url("http", "127.0.0.1");
+    REQUIRE(jar.set_from_header(ip, view("addr=1; Domain=127.0.0.1")));
+    CHECK(s(jar.cookie_header(ip)) == "addr=1");
+    CHECK(jar.cookie_header(make_url("http", "sub.127.0.0.1")).empty());
+
+    const char* parent = "long-parent-domain.example.com";
+    const Url child = make_url("https", "child.long-parent-domain.example.com");
+    REQUIRE(jar.set_from_header(make_url("https", parent), view("hidden=x")));
+    REQUIRE(jar.set_from_header(child, view("shared=2; Domain=long-parent-domain.example.com")));
+    CHECK(s(jar.cookie_header(child)) == "shared=2");
+    const auto saved = jar.export_all();
+    jar.clear();
+    CHECK(jar.get(child).empty());
+    REQUIRE(jar.import_all(saved) == saved.size());
+    CHECK(s(jar.cookie_header(child)) == "shared=2");
+    CHECK(s(jar.cookie_header(ip)) == "addr=1");
+    CHECK(jar.cookie_header(make_url("http", "sub.127.0.0.1")).empty());
 }
 
 TEST_CASE("a cookie cannot be set for an unrelated domain", "[cookie][jar][security]") {

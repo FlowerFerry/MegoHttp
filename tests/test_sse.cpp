@@ -95,6 +95,99 @@ TEST_CASE("sse keeps an empty data line as a blank line in the payload", "[sse]"
     CHECK(str(rec.events[0].data) == "a\n\nb");
 }
 
+TEST_CASE("sse multiline data survives pauses, buffer reuse and parser destruction",
+          "[sse][sse-multiline]") {
+    std::string value = "\xE7\x8C\xAB"; // UTF-8 split across three feeds
+    value.push_back('\0');
+    value.append(64, 'x');
+    Recorder rec;
+    rec.pause_on_first_event = true;
+    {
+        SseParser p(rec);
+        REQUIRE(feed_byte_by_byte(p, "id: 7\r\ndata:\r\ndata:\r\ndata: " + value + "\r"));
+        p.pause();
+        REQUIRE(feed_all(p, "\ndata: tail\ndata:\n\ndata: next\ndata: event\n\n"));
+        REQUIRE(rec.events.empty());
+
+        REQUIRE(p.resume());
+        REQUIRE(p.is_paused());
+        REQUIRE(rec.events.size() == 1);
+        rec.paused = false;
+        REQUIRE(p.resume());
+        CHECK_FALSE(p.is_paused());
+        REQUIRE(p.feed_eof());
+    }
+    REQUIRE(rec.events.size() == 2);
+    CHECK(str(rec.events[0].data) == "\n\n" + value + "\ntail\n");
+    CHECK(str(rec.events[1].data) == "next\nevent");
+    CHECK(str(rec.events[1].last_event_id_at_dispatch) == "7");
+}
+
+TEST_CASE("sse keeps trailing NULs and clears data before the next event",
+          "[sse][sse-multiline]") {
+    for (size_t count : {0, 512}) {
+        CAPTURE(count);
+        const std::string value = std::string(count, 'v') + std::string(2, '\0');
+        Recorder rec;
+        SseParser p(rec);
+        REQUIRE(feed_all(p, "data: a\ndata: " + value + "\n\nid: next\n\n"));
+        REQUIRE(rec.events.size() == 2);
+        CHECK(str(rec.events[0].data) == "a\n" + value);
+        CHECK(rec.events[1].data.empty());
+        CHECK(str(rec.events[1].last_event_id_at_dispatch) == "next");
+    }
+}
+
+TEST_CASE("sse supports multiline events above the default budget when configured",
+          "[sse][sse-multiline]") {
+    SseParser::Limits limits;
+    limits.max_event_bytes = 4 * 1024 * 1024;
+    Recorder rec;
+    SseParser p(rec, limits);
+    std::string expected;
+    for (int i = 0; i < 64; ++i) {
+        const std::string part(48 * 1024, static_cast<char>('a' + i % 26));
+        if (i) expected += '\n';
+        expected += part;
+        REQUIRE(feed_all(p, "data: " + part + "\n"));
+    }
+    REQUIRE(feed_all(p, "\ndata: ok\n\n"));
+    REQUIRE(rec.events.size() == 2);
+    CHECK(str(rec.events[0].data) == expected);
+    CHECK(str(rec.events[1].data) == "ok");
+}
+
+TEST_CASE("sse multiline data and metadata share the event budget", "[sse][sse-multiline]") {
+    std::string wire, expected;
+    for (int i = 0; i < 256; ++i) {
+        wire += "data: payload\n";
+        if (i) expected += '\n';
+        expected += "payload";
+    }
+    wire += "id: 7\nevent: t\n\n";
+    for (size_t metadata_bytes : {2, 1}) {
+        CAPTURE(metadata_bytes);
+        Recorder rec;
+        SseParser::Limits limits;
+        limits.max_event_bytes = expected.size() + metadata_bytes;
+        SseParser p(rec, limits);
+        auto r = feed_all(p, wire);
+        if (metadata_bytes == 2) {
+            REQUIRE(r);
+            REQUIRE(rec.events.size() == 1);
+            CHECK(str(rec.events[0].data) == expected);
+            CHECK(str(rec.events[0].event_type) == "t");
+            CHECK(str(rec.events[0].last_event_id_at_dispatch) == "7");
+        } else {
+            REQUIRE_FALSE(r);
+            CHECK(r.error().code() == ErrorCode::SseEventTooLarge);
+            CHECK(r.error().phase() == ErrorPhase::Receive);
+            CHECK(p.is_failed());
+            CHECK(rec.events.empty());
+        }
+    }
+}
+
 TEST_CASE("sse honours the event field", "[sse]") {
     Recorder rec;
     SseParser p(rec);

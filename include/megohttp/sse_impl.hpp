@@ -4,6 +4,10 @@
 #include <megohttp/sse.hpp>
 #include <megohttp/string_adapter.hpp>
 
+#if MEGOHTTP_HAS_MEMESTRING
+#   include <memepp/variable_buffer.hpp>
+#endif
+
 #include <charconv>
 
 namespace megohttp {
@@ -31,10 +35,14 @@ namespace megohttp {
         bool first_feed_{true};
 
         // --- event assembly ---
-        // Accumulated event data. memepp::string is immutable, so appends go
-        // through a fresh builder seeded with the existing content.
-        string data_;
-        size_t data_len_{0};
+        // Grow one owning buffer per event. Rebuilding the whole prefix for
+        // each data line makes many short lines quadratic.
+#if MEGOHTTP_HAS_MEMESTRING
+        using EventData = memepp::variable_buffer; // memepp::string is immutable
+#else
+        using EventData = string;
+#endif
+        EventData data_;
         bool data_started_{false};
         std::optional<string> event_type_;
         std::optional<string> event_id_;
@@ -60,8 +68,7 @@ namespace megohttp {
         }
 
         void reset_event_state() {
-            data_ = string{};
-            data_len_ = 0;
+            EventData{}.swap(data_);
             data_started_ = false;
             event_type_.reset();
             event_id_.reset();
@@ -77,9 +84,19 @@ namespace megohttp {
             }
 
             SseEvent evt;
-            // data_ is an owning string, not a builder: just move it into the event.
-            evt.data = std::move(data_);
-            data_len_ = 0;
+#if MEGOHTTP_HAS_MEMESTRING
+            // release(string&) strips trailing NULs. Preserve those bytes by
+            // copying with an explicit length only for that case.
+            if (!data_.empty() && data_.back() == 0) {
+                evt.data = to_string(reinterpret_cast<const char*>(data_.data()),
+                                     static_cast<size_t>(data_.size()));
+                EventData{}.swap(data_);
+            } else if (data_.release(evt.data) != 0) {
+                return fail(ErrorCode::OutOfMemory, "Failed to release SSE data");
+            }
+#else
+            evt.data.swap(data_);
+#endif
             evt.event_type = event_type_ ? *event_type_ : string("message");
             evt.id = event_id_;
             evt.retry_ms = event_retry_;
@@ -122,8 +139,9 @@ namespace megohttp {
 
             // The budget is checked before the field is accepted, so an
             // oversized event is rejected rather than silently truncated.
+            const auto data_size = static_cast<size_t>(data_.size());
             if (limits_.max_event_bytes > 0) {
-                size_t current = data_len_ + value.size();
+                size_t current = data_size + detail::to_size(value);
                 if (event_id_) current += event_id_->size();
                 if (event_type_) current += event_type_->size();
                 if (current > limits_.max_event_bytes) {
@@ -136,15 +154,32 @@ namespace megohttp {
                 // Every data line after the first contributes a newline
                 // separator, including an empty one: data:a / data: / data:b
                 // is "a\n\nb".
-                string_builder b;
-                sb_append(b, data_);
-                if (data_started_) {
-                    sb_append(b, '\n');
-                    ++data_len_;
+#if MEGOHTTP_HAS_MEMESTRING && INTPTR_MAX == INT32_MAX
+                // On 32-bit, growing a nonempty MemeString medium buffer
+                // multiplies its capacity by 1667 before dividing by 1000.
+                // Reserve on a fresh buffer to avoid overflowing that product.
+                // capacity() reports the remaining space, not the total.
+                const size_t extra = detail::to_size(value) + data_started_;
+                if (extra > static_cast<size_t>(data_.capacity())) {
+                    EventData next;
+                    const auto needed = static_cast<EventData::size_type>(data_size + extra);
+                    next.reserve(needed);
+                    if (next.capacity() < needed) {
+                        return fail(ErrorCode::OutOfMemory, "Failed to reserve SSE data");
+                    }
+                    next.append(data_);
+                    data_.swap(next);
                 }
-                sb_append(b, value);
-                data_len_ += value.size();
-                data_ = b.release();
+#endif
+                if (data_started_) data_.push_back('\n');
+                if (!value.empty()) data_.append(value);
+#if MEGOHTTP_HAS_MEMESTRING
+                // A failed push_back can report an error without throwing.
+                if (static_cast<size_t>(data_.size()) !=
+                    data_size + data_started_ + detail::to_size(value)) {
+                    return fail(ErrorCode::OutOfMemory, "Failed to append SSE data");
+                }
+#endif
                 data_started_ = true;
                 return VoidResult{};
             }
