@@ -6,7 +6,8 @@
 // The worker thread performs the blocking std::ifstream reads and puts chunks
 // into a bounded queue. BodySource::operator() never performs file I/O; when
 // the queue is empty it returns an empty, non-EOF chunk (the Client's normal
-// backpressure signal) and the Client asks again shortly.
+// backpressure signal). A directly attached source wakes the Client when
+// the worker has data or a terminal result.
 //
 // A FileSource is a shared object because the BodySource returned by
 // body_source() captures a shared_ptr to it. That keeps the worker and its
@@ -22,6 +23,7 @@
 #include <optional>
 
 namespace megohttp {
+    namespace detail { class Exchange; }
 
     class FileSource final : public std::enable_shared_from_this<FileSource> {
     public:
@@ -70,6 +72,11 @@ namespace megohttp {
         void close() noexcept;
 
     private:
+        friend class detail::Exchange;
+        struct Pull;
+#if defined(MGHTTP_INTERNAL_TESTING) && MGHTTP_INTERNAL_TESTING
+        friend struct FileSourceTestAccess;
+#endif
         class Impl;
         explicit FileSource(std::shared_ptr<Impl> impl) noexcept;
 

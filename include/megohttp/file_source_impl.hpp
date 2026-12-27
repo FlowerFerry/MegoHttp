@@ -10,6 +10,7 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -71,6 +72,22 @@ namespace file_source_detail {
             return std::make_pair(string_view{}, false);
         }
 
+        // One consumer per file. Check again under the producer's lock: the
+        // read may have completed between next() and this registration.
+        using Wake = std::function<void()>;
+        bool wait_ready(const std::shared_ptr<Wake>& wake) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!wake_.expired()) return false; // another active consumer
+                if (queue_.empty() && !failed_ && !eof_ && !closed_) {
+                    wake_ = wake;
+                    return true;
+                }
+            }
+            (*wake)();
+            return true;
+        }
+
         std::optional<uint64_t> size() const noexcept {
             std::lock_guard<std::mutex> lock(mutex_);
             return size_;
@@ -87,26 +104,30 @@ namespace file_source_detail {
         }
 
         void close() noexcept {
+            std::weak_ptr<Wake> wake;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 closed_ = true;
                 stopped_ = true;
                 queue_.clear();
+                wake.swap(wake_);
             }
             space_.notify_all();
-            data_.notify_all();
+            if (auto notify = wake.lock()) (*notify)();
         }
 
     private:
         void fail(Error error) {
+            std::weak_ptr<Wake> wake;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (!stopped_) {
                     failed_ = true;
                     error_ = std::move(error);
+                    wake.swap(wake_);
                 }
             }
-            data_.notify_all();
+            if (auto notify = wake.lock()) (*notify)();
         }
 
         void run() {
@@ -132,12 +153,19 @@ namespace file_source_detail {
                     const bool eof = file_.eof();
                     const bool bad = file_.bad();
 
-                    if (got > 0) {
-                        chunk.resize(static_cast<size_t>(got));
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        if (stopped_) return;
-                        queue_.push_back(std::move(chunk));
-                        data_.notify_one();
+                    if (got > 0 || (eof && !bad)) {
+                        std::weak_ptr<Wake> wake;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (stopped_) return;
+                            if (got > 0) {
+                                chunk.resize(static_cast<size_t>(got));
+                                queue_.push_back(std::move(chunk));
+                            }
+                            if (eof && !bad) eof_ = true;
+                            wake.swap(wake_);
+                        }
+                        if (auto notify = wake.lock()) (*notify)();
                     }
 
                     if (bad) {
@@ -146,15 +174,7 @@ namespace file_source_detail {
                                        "file read failed: ", to_view(path_))});
                         return;
                     }
-                    if (eof) {
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            if (stopped_) return;
-                            eof_ = true;
-                        }
-                        data_.notify_all();
-                        return;
-                    }
+                    if (eof) return;
                     if (got == 0) {
                         // A non-EOF read that made no progress would spin the
                         // worker forever; report it instead of busy-looping.
@@ -187,7 +207,9 @@ namespace file_source_detail {
 
         mutable std::mutex mutex_;
         std::condition_variable space_;
-        std::condition_variable data_;
+        // The exchange owns the one-shot registration. Cancellation releases
+        // it even if the worker is still blocked in a read.
+        std::weak_ptr<Wake> wake_;
         std::deque<std::vector<uint8_t>> queue_;
         std::vector<uint8_t> current_;
         Error error_;
@@ -273,9 +295,15 @@ namespace file_source_detail {
         return self;
     }
 
+    // Preserve the normal BodySource signature and ownership through copies
+    // while letting the client recognize an unwrapped file on an empty pull.
+    struct FileSource::Pull {
+        std::shared_ptr<FileSource> source;
+        auto operator()() const { return source->next(); }
+    };
+
     inline Request::BodySource FileSource::body_source() {
-        auto self = shared_from_this();
-        return [self]() { return self->next(); };
+        return Pull{shared_from_this()};
     }
 
     inline VoidResult FileSource::attach_to(Request& request) {

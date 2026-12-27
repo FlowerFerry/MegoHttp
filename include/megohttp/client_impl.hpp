@@ -17,6 +17,7 @@
 #endif
 
 #include <megohttp/content_encoder.hpp>
+#include <megohttp/file_source.hpp>
 
 #include <atomic>
 #include <cstdlib>
@@ -642,6 +643,12 @@ namespace megohttp {
             // self-hold so the Exchange can be destroyed.
             void clear_pause_hold() { pause_hold_.reset(); }
 
+            void install_terminal_cleanup() {
+                state_->on_terminal_cleanup = [weak = weak_from_this()] {
+                    if (auto self = weak.lock()) self->clear_pause_hold();
+                };
+            }
+
             void set_parser(std::unique_ptr<ResponseParser> p) {
                 parser_ = std::move(p);
             }
@@ -840,6 +847,49 @@ namespace megohttp {
                     });
             }
 
+            // An empty file queue has a producer. Register a one-shot wake
+            // without keeping the loop or exchange alive on the file thread.
+            bool wait_for_file(const Request::BodySource& src) {
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+                const auto* file = src.target<FileSource::Pull>();
+                if (!file) return false;
+                const auto gen = state_->attempt_generation;
+                std::weak_ptr<Executor> loop = state_->executor;
+                auto resume = [weak = weak_from_this(), gen] {
+                    auto self = weak.lock();
+                    if (!self || self->state_->finished.load() || self->complete_ ||
+                        gen != self->state_->attempt_generation) return;
+                    self->install_terminal_cleanup();
+                    self->send_body_streaming();
+                };
+                auto wake = [loop, resume]() noexcept {
+                    if (auto ex = loop.lock()) {
+                        try {
+                            ex->post(resume);
+                        } catch (...) {
+                            // A throwing custom executor must not unwind a
+                            // detached reader or noexcept close().
+                            try { ex->schedule_after(Duration::zero(), resume); }
+                            catch (...) {}
+                        }
+                    }
+                };
+                auto ticket = std::make_shared<FileSource::Impl::Wake>(std::move(wake));
+                if (!file->source->impl_->wait_ready(ticket)) return false;
+                // No write or timer need be outstanding (send_timeout may be
+                // zero). Hold only until resume or terminal cleanup, independent
+                // of pause_hold_ for a concurrent response after 100 Continue.
+                state_->on_terminal_cleanup = [self = shared_from_this(), ticket] {
+                    self->disarm_send_timer();
+                    self->clear_pause_hold();
+                };
+                return true;
+#else
+                (void)src;
+                return false;
+#endif
+            }
+
             // Streaming body: pull chunks from BodySource and write them.
             // Backpressure: empty chunk from Source means "not ready, retry later".
             //
@@ -849,6 +899,7 @@ namespace megohttp {
             // without the wrapper would make the server read them as a new
             // response, which is worse than failing.
             void send_body_streaming() {
+                if (complete_ || state_->finished.load()) return;
                 auto& src = *state_->request.body_source();
                 Result<std::pair<string_view, bool>> r = Error{
                     ErrorCode::Unknown, ErrorPhase::None, string("body source threw")};
@@ -865,6 +916,7 @@ namespace megohttp {
                 auto& data = body.first;
                 const bool eof = body.second;
                 if (data.empty() && !eof) {
+                    if (wait_for_file(src)) return;
                     // Backpressure: Source not ready. Retry shortly.
                     //
                     // The timer is stored on the Exchange so a cancel, timeout
@@ -3565,10 +3617,7 @@ namespace megohttp {
             // stores a reference to it), and the Exchange must keep itself alive
             // while the exchange is in flight. It does so via shared_from_this().
             auto exchange = std::make_shared<detail::Exchange>(st);
-            std::weak_ptr<detail::Exchange> weak_exchange = exchange;
-            st->on_terminal_cleanup = [weak_exchange]() {
-                if (auto ex = weak_exchange.lock()) ex->clear_pause_hold();
-            };
+            exchange->install_terminal_cleanup();
             auto parser = std::make_unique<ResponseParser>(
                 *exchange, st->options.parser_limits);
             // The parser must know the request method: a response to HEAD never
