@@ -168,6 +168,7 @@ namespace megohttp {
                     return fail(ErrorCode::MultipartLimitExceeded, "too many parts");
                 }
                 part_bytes_ = 0;
+                header_search_start_ = 0;
                 state_ = State::Headers;
             }
             return state_ == State::Failed ? fail_error_ : VoidResult{};
@@ -368,8 +369,11 @@ namespace megohttp {
                 return true;
             }
 
-            const size_t end = buffer_.find("\r\n\r\n");
+            const size_t end = buffer_.find("\r\n\r\n", header_search_start_);
             if (end == std::string::npos) {
+                // Header bytes stay in the buffer until the block is complete.
+                // Recheck up to three bytes for a CRLFCRLF split across feeds.
+                header_search_start_ = buffer_.size() > 3 ? buffer_.size() - 3 : 0;
                 if (buffer_.size() > limits_.max_header_bytes) {
                     fail(ErrorCode::MultipartLimitExceeded, "part headers too large");
                 }
@@ -440,7 +444,7 @@ namespace megohttp {
         Limits limits_;
         std::string needle_;
         std::string buffer_;
-        std::string header_buf_;
+        size_t header_search_start_{0};
         State state_{State::Preamble};
         size_t part_count_{0};
         size_t part_bytes_{0};

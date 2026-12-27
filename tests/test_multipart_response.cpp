@@ -357,6 +357,94 @@ TEST_CASE("multipart split across feeds", "[multipart][response]") {
     }
 }
 
+TEST_CASE("multipart scans a long fragmented header and restarts for each part",
+          "[multipart][response][fragmented-headers]") {
+    const std::string pad(60000, 'x');
+    Collector c;
+    MultipartResponseParser p(c, "b");
+    REQUIRE(feed_in_chunks(p, "--b\r\nX-Pad: " + pad + "\r\nX-Tail: ok\r\n\r", 1));
+    CHECK(c.parts_headers.empty());
+    // The last LF, a shorter header block and an empty one share a feed.
+    REQUIRE(feed_in_chunks(p, "\none\r\n--b\r\nX: y\r\n\r\ntwo\r\n--b\r\n\r\nthree\r\n--b--\r\n", 0));
+    REQUIRE(p.is_complete());
+    REQUIRE(c.parts_headers.size() == 3);
+    const auto value = c.parts_headers[0].get("x-pad");
+    REQUIRE(value.has_value());
+    CHECK(std::string(value->data(), value->size()) == pad);
+    CHECK(c.parts_headers[0].get("x-tail").value_or("") == "ok");
+    CHECK(c.parts_headers[1].get("x").value_or("") == "y");
+    CHECK(c.parts_headers[2].size() == 0);
+    CHECK(c.parts_data == std::vector<std::string>{"one", "two", "three"});
+    CHECK(c.complete_count == 1);
+}
+
+TEST_CASE("multipart resumes a buffered boundary before a split header terminator",
+          "[multipart][response][fragmented-headers]") {
+    struct PauseOnce : Collector {
+        bool on_part_data(string_view data) override {
+            Collector::on_part_data(data);
+            return parts_data.size() != 1;
+        }
+    };
+    const std::string prefix = "--b\r\n\r\none\r\n--b\r\nX-First: abc\r\nX-Last: def";
+    const std::string suffix = "\r\n\r\ntwo\r\n--b--\r\n";
+    for (size_t cut = 0; cut <= 4; ++cut) {
+        CAPTURE(cut);
+        PauseOnce c;
+        MultipartResponseParser p(c, "b");
+        REQUIRE(feed_in_chunks(p, prefix + suffix.substr(0, cut), 0));
+        REQUIRE(c.parts_headers.size() == 1);
+        REQUIRE(feed_in_chunks(p, "", 0));
+        CHECK(c.parts_headers.size() == (cut == 4 ? 2u : 1u));
+        REQUIRE(feed_in_chunks(p, suffix.substr(cut), 0));
+        REQUIRE(p.is_complete());
+        REQUIRE(c.parts_headers.size() == 2);
+        CHECK(c.parts_headers[1].get("x-last").value_or("") == "def");
+        CHECK(c.parts_data == std::vector<std::string>{"one", "two"});
+        CHECK(c.complete_count == 1);
+    }
+}
+
+TEST_CASE("multipart fragmented headers preserve limit and error timing",
+          "[multipart][response][fragmented-headers]") {
+    Collector c;
+    MultipartResponseParser::Limits limits;
+    limits.max_header_bytes = 4;
+    limits.allow_continuous_stream = true;
+    MultipartResponseParser p(c, "b", limits);
+    SECTION("complete delimiter at the limit") {
+        REQUIRE(feed_in_chunks(p, "--b\r\nX: a", 1));
+        REQUIRE(feed_in_chunks(p, "\r\n\r\n", 0));
+        REQUIRE(c.parts_headers.size() == 1);
+        CHECK(c.parts_headers[0].get("x").value_or("") == "a");
+        return;
+    }
+    SECTION("unfinished header counts all buffered bytes") {
+        REQUIRE(feed_in_chunks(p, "--b\r\nX: a", 1));
+        auto r = feed_in_chunks(p, "\r", 0);
+        REQUIRE_FALSE(r);
+        CHECK(r.error().code() == ErrorCode::MultipartLimitExceeded);
+        CHECK(r.error().phase() == ErrorPhase::Receive);
+    }
+    SECTION("invalid field is rejected once terminated") {
+        REQUIRE(feed_in_chunks(p, "--b\r\nbad", 1));
+        auto r = feed_in_chunks(p, "\r\n\r\n", 0);
+        REQUIRE_FALSE(r);
+        CHECK(r.error().code() == ErrorCode::MultipartPartHeaderInvalid);
+        CHECK(r.error().phase() == ErrorPhase::Receive);
+    }
+    SECTION("continuous EOF inside a header is truncated") {
+        REQUIRE(feed_in_chunks(p, "--b\r\nX:\r\n", 1));
+        auto r = p.feed_eof();
+        REQUIRE_FALSE(r);
+        CHECK(r.error().code() == ErrorCode::MultipartTruncated);
+        CHECK(r.error().phase() == ErrorPhase::Receive);
+    }
+    CHECK(p.is_failed());
+    CHECK(c.parts_headers.empty());
+    CHECK(c.complete_count == 0);
+}
+
 TEST_CASE("multipart rejects an over-long boundary", "[multipart][response]") {
     // RFC 2046 caps a boundary at 70 characters.
     const std::string longb(200, 'x');
