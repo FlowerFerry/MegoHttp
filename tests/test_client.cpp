@@ -15,12 +15,14 @@
 
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #   include <winsock2.h>
@@ -880,6 +882,195 @@ TEST_CASE("post sends body", "[client]") {
     srv.stop();
 }
 
+
+namespace {
+
+// Hold the queued callbacks separately from their handles: a cancelled alarm
+// can already be in the executor's queue when a new stage starts.
+struct IdleLoop final : Executor {
+    struct Handle final : Timer {
+        bool cancelled{false};
+        void cancel() override { cancelled = true; }
+        bool is_cancelled() const noexcept override { return cancelled; }
+    };
+    struct Event {
+        megohttp::Duration delay;
+        std::shared_ptr<Handle> handle;
+        std::function<void()> callback;
+    };
+    explicit IdleLoop(std::vector<Event>& events) : events(events) {}
+    std::vector<Event>& events;
+    TimePoint clock{};
+    bool reject{false};
+    bool throw_on_schedule{false};
+    TimePoint now() const noexcept override { return clock; }
+    bool is_in_loop_thread() const noexcept override { return true; }
+    void post(std::function<void()>) override { FAIL("unexpected post"); }
+    std::shared_ptr<Timer> schedule_after(megohttp::Duration d,
+                                          std::function<void()> fn) override {
+        if (throw_on_schedule) throw std::bad_alloc{};
+        if (reject) return {};
+        auto handle = std::make_shared<Handle>();
+        events.push_back({d, handle, std::move(fn)});
+        return handle;
+    }
+    void fire(size_t index) {
+        REQUIRE(index < events.size());
+        auto fn = std::move(events[index].callback);
+        REQUIRE(fn);
+        fn();
+    }
+};
+
+} // namespace
+
+TEST_CASE("idle alarms follow the last progress without one timer per chunk",
+          "[client][timeout][idle-alarm]") {
+    using namespace std::chrono_literals;
+    std::vector<IdleLoop::Event> events;
+    auto loop = std::make_shared<IdleLoop>(events);
+    auto state = std::make_shared<detail::RequestState>();
+    state->executor = loop;
+    state->options.send_timeout = state->options.recv_timeout = 100ms;
+    int calls = 0;
+    Error error;
+    state->on_complete = [&](Result<Response> r) {
+        ++calls;
+        if (!r) error = r.error();
+    };
+    auto exchange = std::make_shared<detail::Exchange>(state);
+
+    SECTION("write progress advances only the idle deadline") {
+        exchange->arm_send_timer();
+        for (int i = 0; i < 64; ++i) {
+            loop->clock += 1ms;
+            exchange->rearm_send_timer();
+        }
+        REQUIRE(events.size() == 1);
+        CHECK_FALSE(events[0].handle->is_cancelled());
+        loop->clock += 36ms;
+        loop->fire(0);
+        CHECK(calls == 0);
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay == 64ms);
+        loop->clock += 64ms;
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutSend);
+        CHECK(error.phase() == ErrorPhase::Send);
+    }
+    SECTION("read progress, late dispatch and more progress during the remainder") {
+        exchange->arm_recv_timer();
+        loop->clock += 70ms;
+        exchange->rearm_recv_timer();
+        REQUIRE(events.size() == 1);
+        loop->clock += 46ms;
+        loop->fire(0);
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay == 54ms);
+        loop->clock += 40ms;
+        exchange->rearm_recv_timer();
+        loop->clock += 14ms;
+        loop->fire(1);
+        REQUIRE(events.size() == 3);
+        CHECK(events[2].delay == 86ms);
+        CHECK(calls == 0);
+        loop->clock += 91ms;
+        loop->fire(2);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+        CHECK(error.phase() == ErrorPhase::Receive);
+    }
+    SECTION("a queued alarm cannot expire a resumed receive interval") {
+        exchange->arm_recv_timer();
+        loop->clock += 90ms;
+        exchange->pause_recv_timer();
+        REQUIRE(events.size() == 1);
+        CHECK(events[0].handle->is_cancelled());
+        loop->clock += 1s;
+        exchange->rearm_recv_timer();
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay == 100ms);
+        loop->fire(0);
+        CHECK(calls == 0);
+        loop->clock += 100ms;
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+    }
+    SECTION("progress after 100 Continue cannot extend the other direction") {
+        exchange->arm_send_timer();
+        exchange->arm_recv_timer();
+        loop->clock += 70ms;
+        exchange->rearm_send_timer();
+        REQUIRE(events.size() == 2);
+        loop->clock += 30ms;
+        loop->fire(0);
+        REQUIRE(events.size() == 3);
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+        CHECK(events[2].handle->is_cancelled());
+        loop->clock += 70ms;
+        loop->fire(2);
+        CHECK(calls == 1);
+    }
+    SECTION("a timer dispatched before its deadline cannot fail the request") {
+        exchange->arm_recv_timer();
+        loop->clock += 99500us;
+        loop->fire(0);
+        REQUIRE(calls == 0);
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay >= 500us);
+        CHECK(events[1].delay <= 1ms);
+        loop->clock += events[1].delay;
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+    }
+    SECTION("an expired attempt cannot time out the next request") {
+        exchange->arm_send_timer();
+        state->release_attempt(false);
+        loop->clock += 1s;
+        loop->fire(0);
+        CHECK(calls == 0);
+        CHECK(events.size() == 1);
+    }
+    SECTION("no handle on initial scheduling failure permits another attempt") {
+        loop->reject = true;
+        exchange->arm_recv_timer();
+        loop->reject = false;
+        exchange->rearm_recv_timer();
+        REQUIRE(events.size() == 1);
+        loop->clock += 100ms;
+        loop->fire(0);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+    }
+    SECTION("failure to schedule the remaining interval cannot silently drop the timeout") {
+        exchange->arm_send_timer();
+        loop->clock += 50ms;
+        exchange->rearm_send_timer();
+        SECTION("executor returns no handle") { loop->reject = true; }
+        SECTION("executor throws") { loop->throw_on_schedule = true; }
+        loop->clock += 50ms;
+        loop->fire(0);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::Unknown);
+        CHECK(error.phase() == ErrorPhase::Send);
+    }
+    SECTION("disabled and disarmed stages stay inactive") {
+        state->options.send_timeout = state->options.recv_timeout = 0ms;
+        exchange->arm_send_timer();
+        exchange->arm_recv_timer();
+        CHECK(events.empty());
+        exchange->disarm_send_timer();
+        exchange->disarm_recv_timer();
+        exchange->rearm_send_timer();
+        exchange->rearm_recv_timer();
+        CHECK(events.empty());
+    }
+}
 
 TEST_CASE("options validate rejects bad timeouts", "[client][timeout]") {
     SECTION("negative dns_timeout") {

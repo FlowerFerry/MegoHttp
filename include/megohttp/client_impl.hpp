@@ -653,9 +653,78 @@ namespace megohttp {
                 parser_ = std::move(p);
             }
 
-            // send_timeout is an IDLE timeout: every successful write
-            // (head, body chunk, trailer) starts a fresh interval. A stalled
-            // write fails after one full interval.
+            // One outstanding alarm per direction. Progress moves the idle
+            // deadline without allocating a timer or queuing a cancellation.
+            // Both directions can be active after 100 Continue.
+            struct IdleTimer {
+                std::shared_ptr<Timer> handle;
+                TimePoint last_progress{};
+                uint64_t generation{0};
+
+                void cancel() {
+                    ++generation; // a cancelled handler may already be queued
+                    if (handle) {
+                        handle->cancel();
+                        handle.reset();
+                    }
+                }
+            };
+
+            bool receive_paused() const noexcept {
+                return sink_paused_ || multipart_paused_ || sse_paused_;
+            }
+
+            void schedule_idle_timer(ErrorPhase phase, Duration delay) {
+                auto& timer = phase == ErrorPhase::Send ? send_timer_ : recv_timer_;
+                const auto generation = ++timer.generation;
+                const auto attempt = state_->attempt_generation;
+                timer.handle = state_->executor->schedule_after(delay,
+                    [self = shared_from_this(), phase, generation, attempt] {
+                        if (self->complete_ || self->state_->finished.load() ||
+                            attempt != self->state_->attempt_generation) return;
+                        self->check_idle_timer(phase, generation);
+                    });
+            }
+
+            void check_idle_timer(ErrorPhase phase, uint64_t generation) {
+                const bool sending = phase == ErrorPhase::Send;
+                auto& timer = sending ? send_timer_ : recv_timer_;
+                if (generation != timer.generation) return;
+                timer.handle.reset();
+                if (!sending && receive_paused()) return;
+
+                const auto limit = sending ? state_->options.send_timeout
+                                           : state_->options.recv_timeout;
+                const auto elapsed = state_->executor->now() - timer.last_progress;
+                if (elapsed < limit) {
+                    // Progress or an early wake. Schedule only the remainder,
+                    // accounting for any delay dispatching the original alarm.
+                    auto remaining = limit - elapsed;
+#if MGHTTP_BACKEND_LIBUV
+                    // uv_timer_start truncates to milliseconds. Avoid repeatedly
+                    // dispatching a zero-delay timer for a fractional remainder.
+                    if (remaining < std::chrono::milliseconds(1))
+                        remaining = std::chrono::milliseconds(1);
+#endif
+                    try {
+                        schedule_idle_timer(phase, remaining);
+                        if (timer.handle) return;
+                    } catch (...) {
+                        // An executor exception must not escape the timer callback.
+                    }
+                    fail(Error{ErrorCode::Unknown, phase,
+                               string("could not reschedule idle timer")});
+                    return;
+                }
+                if (sending) {
+                    fail(Error{ErrorCode::TimeoutSend, phase,
+                               string("request send idle timeout")});
+                } else {
+                    fail(Error{ErrorCode::TimeoutRecv, phase,
+                               string("response receive idle timeout")});
+                }
+            }
+
             void arm_send_timer() {
                 send_stage_active_ = true;
                 rearm_send_timer();
@@ -665,21 +734,13 @@ namespace megohttp {
                 if (!send_stage_active_ || complete_ || state_->finished.load()) return;
                 const auto d = state_->options.send_timeout;
                 if (d == Duration::zero()) return;
-                if (send_timer_) send_timer_->cancel();
-                const uint64_t generation = ++send_timer_generation_;
-                auto self = shared_from_this();
-                send_timer_ = state_->executor->schedule_after(d, [self, generation] {
-                    if (self->complete_ || self->state_->finished.load()) return;
-                    if (generation != self->send_timer_generation_) return;
-                    self->fail(Error{ErrorCode::TimeoutSend, ErrorPhase::Send,
-                                     string("request send idle timeout")});
-                });
+                send_timer_.last_progress = state_->executor->now();
+                if (!send_timer_.handle) schedule_idle_timer(ErrorPhase::Send, d);
             }
 
             void disarm_send_timer() {
                 send_stage_active_ = false;
-                ++send_timer_generation_;
-                if (send_timer_) { send_timer_->cancel(); send_timer_.reset(); }
+                send_timer_.cancel();
             }
 
             // recv_timeout is an IDLE timeout: every non-empty read starts a
@@ -701,38 +762,23 @@ namespace megohttp {
 
             void rearm_recv_timer() {
                 if (!recv_stage_active_ || complete_ || state_->finished.load()) return;
-                if (sink_paused_ || multipart_paused_ || sse_paused_) {
+                if (receive_paused()) {
                     pause_recv_timer();
                     return;
                 }
                 const auto d = state_->options.recv_timeout;
                 if (d == Duration::zero()) return;
-                if (recv_timer_) recv_timer_->cancel();
-                const uint64_t generation = ++recv_timer_generation_;
-                auto self = shared_from_this();
-                recv_timer_ = state_->executor->schedule_after(d, [self, generation] {
-                    if (self->complete_ || self->state_->finished.load()) return;
-                    if (generation != self->recv_timer_generation_) return;
-                    if (self->sink_paused_ || self->multipart_paused_ ||
-                        self->sse_paused_) return;
-                    self->fail(Error{ErrorCode::TimeoutRecv, ErrorPhase::Receive,
-                                     string("response receive idle timeout")});
-                });
+                recv_timer_.last_progress = state_->executor->now();
+                if (!recv_timer_.handle) schedule_idle_timer(ErrorPhase::Receive, d);
             }
 
             void pause_recv_timer() {
-                // Invalidate any callback that may already be queued, even
-                // when the handle has already been dropped.
-                ++recv_timer_generation_;
-                if (!recv_timer_) return;
-                recv_timer_->cancel();
-                recv_timer_.reset();
+                recv_timer_.cancel();
             }
 
             void disarm_recv_timer() {
                 recv_stage_active_ = false;
-                ++recv_timer_generation_;
-                if (recv_timer_) { recv_timer_->cancel(); recv_timer_.reset(); }
+                recv_timer_.cancel();
             }
 
             // Start by sending the encoded head.
@@ -1921,14 +1967,8 @@ namespace megohttp {
 
             std::shared_ptr<RequestState> state_;
             std::unique_ptr<ResponseParser> parser_;
-            std::shared_ptr<Timer> send_timer_;
-            std::shared_ptr<Timer> recv_timer_;
-            // Idle-timeout generations invalidate callbacks that were already
-            // queued before a rearm/pause/disarm.
-            uint64_t send_timer_generation_{0};
-            uint64_t recv_timer_generation_{0};
-            bool send_stage_active_{false};
-            bool recv_stage_active_{false};
+            IdleTimer send_timer_;
+            IdleTimer recv_timer_;
             // Backpressure retry for a BodySource that is not ready yet. Owned
             // here so the terminal path can cancel it; an uncancelled timer
             // would call the user's BodySource after the request finished.
@@ -1947,6 +1987,9 @@ namespace megohttp {
             // means a `false` from the sink cannot be honoured (nothing could
             // ever resume it), so delivery continues as before.
             std::shared_ptr<Request::BodySinkFlow> sink_flow_;
+            bool send_stage_active_{false};
+            bool recv_stage_active_{false};
+            bool complete_{false};
             bool sink_paused_{false};
             // True while an async_read_some is outstanding. The transport
             // contract allows exactly one; read_more() is reachable from both the
@@ -1959,7 +2002,6 @@ namespace megohttp {
             // Head kept for the streaming path, where there is no BufferSink to
             // carry it to the caller.
             std::optional<ResponseHead> head_;
-            bool complete_{false};
             // Set while an SSE flow pause has no outstanding transport read.
             // Broken on resume, failure, or completion.
             std::shared_ptr<Exchange> pause_hold_;

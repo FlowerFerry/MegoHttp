@@ -327,6 +327,12 @@ struct FileSourceTestAccess {
 namespace {
 
 struct UploadLoop final : Executor {
+    struct Alarm final : Timer {
+        bool cancelled{false};
+        void cancel() override { cancelled = true; }
+        bool is_cancelled() const noexcept override { return cancelled; }
+    };
+    TimePoint clock{};
     std::mutex mu;
     std::condition_variable ready;
     std::deque<std::function<void()>> tasks;
@@ -355,11 +361,14 @@ struct UploadLoop final : Executor {
         return tasks.empty();
     }
     bool is_in_loop_thread() const noexcept override { return false; }
-    TimePoint now() const noexcept override { return Clock::now(); }
+    TimePoint now() const noexcept override { return clock; }
     std::shared_ptr<Timer> schedule_after(Duration d, std::function<void()> fn) override {
         if (d == std::chrono::milliseconds(10)) ++polls;
-        else timeout = std::move(fn);
-        return {};
+        else timeout = [this, due = clock + d, fn = std::move(fn)] {
+            clock = due;
+            fn();
+        };
+        return std::make_shared<Alarm>();
     }
 };
 
