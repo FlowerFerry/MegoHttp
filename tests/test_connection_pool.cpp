@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <megohttp/connection_pool.hpp>
+#include <megohttp/client.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -29,7 +30,8 @@ struct DummyStream : AsyncByteStream {
         if (cb) cb(Result<size_t>{0});
     }
     void async_close(CloseCallback cb) override { open_ = false; if (cb) cb(); }
-    bool is_open() const noexcept override { return open_; }
+    bool is_open() const noexcept override { ++checks; return open_; }
+    mutable size_t checks{0};
     bool open_{true};
 };
 
@@ -70,7 +72,173 @@ public:
     TimePoint now() const noexcept override { return TimePoint::clock::now(); }
 };
 
+struct ManualExecutor : NullExecutor {
+    TimePoint clock{};
+    TimePoint now() const noexcept override { return clock; }
+};
+
+// Exercise the actual Client return path. A direct, fully drained TCP stream
+// has no background I/O, so these stand-ins stay open until explicitly closed.
+void return_direct(const std::shared_ptr<ConnectionPool>& pool, const PoolKey& key,
+                   std::shared_ptr<AsyncByteStream> stream) {
+    detail::RequestState request;
+    request.pool = pool;
+    request.pool_key = key;
+    request.stream = std::move(stream);
+    request.pool_reserved = request.pooled_clean = true;
+    request.release_attempt(true);
+}
+
 } // namespace
+
+TEST_CASE("direct HTTP reuse only probes the requested live origin",
+          "[connection_pool][pool-scan]") {
+    auto ex = std::make_shared<ManualExecutor>();
+    PoolOptions opts;
+    opts.max_total_connections = 64;
+    auto pool = std::make_shared<ConnectionPool>(ex, opts);
+    std::vector<std::shared_ptr<DummyStream>> streams;
+    for (uint16_t port = 1; port <= 64; ++port) {
+        auto k = key_for("example.com", port);
+        REQUIRE(acquire_sync(*pool, k).code == ErrorCode::NotFound);
+        streams.push_back(std::make_shared<DummyStream>());
+        return_direct(pool, k, streams.back());
+    }
+    for (auto& stream : streams) stream->checks = 0;
+    auto hit = acquire_sync(*pool, key_for("example.com", 64));
+    REQUIRE(hit.stream == streams.back());
+    CHECK(streams.back()->checks == 1);
+    size_t unrelated = 0;
+    for (size_t i = 0; i < 63; ++i) unrelated += streams[i]->checks;
+    CHECK(unrelated == 0);
+    CHECK(pool->idle_count() == 63);
+    CHECK(pool->busy_count() == 1);
+}
+
+TEST_CASE("a late timer frees an expired origin for the oldest waiter before a hit",
+          "[connection_pool][pool-scan]") {
+    auto ex = std::make_shared<ManualExecutor>();
+    PoolOptions opts;
+    opts.max_total_connections = 2;
+    opts.idle_timeout = std::chrono::seconds(10);
+    auto pool = std::make_shared<ConnectionPool>(ex, opts);
+    auto a = key_for("a", 80), b = key_for("b", 80), c = key_for("c", 80);
+    auto first = std::make_shared<DummyStream>(), last = std::make_shared<DummyStream>();
+    REQUIRE(acquire_sync(*pool, a).code == ErrorCode::NotFound);
+    return_direct(pool, a, first);
+    ex->clock += std::chrono::seconds(4);
+    REQUIRE(acquire_sync(*pool, b).code == ErrorCode::NotFound);
+    return_direct(pool, b, last);
+    bool served = false;
+    pool->acquire(c, [&](Result<PooledConnection> result) {
+        REQUIRE_FALSE(result);
+        CHECK(result.error().code() == ErrorCode::NotFound);
+        CHECK_FALSE(first->open_);
+        CHECK(pool->waiting_count() == 0);
+        CHECK(pool->idle_count() == 1);
+        CHECK(pool->busy_count() == 1);
+        served = true;
+    });
+    REQUIRE_FALSE(served);
+    ex->clock += std::chrono::seconds(6);
+    CHECK(acquire_sync(*pool, b).stream == last);
+    CHECK(served);
+    CHECK(pool->busy_count() == 2);
+    CHECK(pool->idle_count() == 0);
+}
+
+TEST_CASE("an opaque stream closing silently still frees capacity on an unrelated hit",
+          "[connection_pool][pool-scan]") {
+    auto ex = std::make_shared<ManualExecutor>();
+    PoolOptions opts;
+    opts.max_total_connections = 2;
+    opts.idle_timeout = Duration::zero();
+    auto pool = std::make_shared<ConnectionPool>(ex, opts);
+    auto a = key_for("a", 80), b = key_for("b", 80), c = key_for("c", 80);
+    auto external = std::make_shared<DummyStream>(), direct = std::make_shared<DummyStream>();
+    REQUIRE(acquire_sync(*pool, b).code == ErrorCode::NotFound);
+    return_direct(pool, b, direct);
+    REQUIRE(acquire_sync(*pool, a).code == ErrorCode::NotFound);
+    pool->put(PooledConnection{external, a}, true);
+    int owner = 0;
+    pool->acquire_for(c, &owner, [](Result<PooledConnection>) { FAIL("cancelled"); });
+    bool granted = false;
+    pool->acquire(c, [&](Result<PooledConnection> result) {
+        REQUIRE_FALSE(result);
+        granted = result.error().code() == ErrorCode::NotFound;
+    });
+    pool->cancel_wait(&owner);
+    REQUIRE(pool->waiting_count() == 1);
+    external->open_ = false;
+    CHECK(acquire_sync(*pool, b).stream == direct);
+    CHECK(granted);
+    CHECK(pool->idle_count() == 0);
+    CHECK(pool->busy_count() == 2);
+    CHECK(pool->waiting_count() == 0);
+}
+
+TEST_CASE("possibly active client streams are rechecked before reserving another origin",
+          "[connection_pool][pool-scan]") {
+    auto ex = std::make_shared<ManualExecutor>();
+    PoolOptions opts;
+    opts.max_total_connections = 1;
+    opts.idle_timeout = Duration::zero();
+    auto pool = std::make_shared<ConnectionPool>(ex, opts);
+    detail::RequestState request;
+    request.pool = pool;
+    request.pool_key = key_for("a", 80);
+    SECTION("TLS") { request.pool_key.scheme = string("https"); }
+    SECTION("proxy") { request.pool_key.proxy_type = string("http"); }
+    SECTION("Expect") { request.expect_continue_sent = true; }
+    SECTION("earlier attempt") { request.attempt_generation = 1; }
+    SECTION("pending I/O") { request.pool_io_pending = true; }
+    auto stream = std::make_shared<DummyStream>();
+    REQUIRE(acquire_sync(*pool, request.pool_key).code == ErrorCode::NotFound);
+    request.pool_reserved = request.pooled_clean = true;
+    request.stream = stream;
+    request.release_attempt(true);
+    REQUIRE(pool->idle_count() == 1);
+    stream->open_ = false;
+    CHECK(acquire_sync(*pool, key_for("b", 80)).code == ErrorCode::NotFound);
+    CHECK(pool->idle_count() == 0);
+    CHECK(pool->busy_count() == 1);
+    CHECK(pool->waiting_count() == 0);
+}
+
+TEST_CASE("synchronous waiter handoff publishes counts before a reentrant return",
+          "[connection_pool][pool-scan]") {
+    auto ex = std::make_shared<ManualExecutor>();
+    PoolOptions opts;
+    opts.max_total_connections = 1;
+    auto pool = std::make_shared<ConnectionPool>(ex, opts);
+    auto k = key_for("a", 80);
+    auto stream = std::make_shared<DummyStream>();
+    REQUIRE(acquire_sync(*pool, k).code == ErrorCode::NotFound);
+    pool->acquire(k, [&](Result<PooledConnection> result) {
+        REQUIRE(result);
+        CHECK(pool->idle_count() == 0);
+        CHECK(pool->busy_count() == 1);
+        CHECK(pool->waiting_count() == 1);
+        return_direct(pool, k, result.value().stream);
+    });
+    bool granted = false;
+    pool->acquire(key_for("b", 80), [&](Result<PooledConnection> result) {
+        REQUIRE_FALSE(result);
+        CHECK(result.error().code() == ErrorCode::NotFound);
+        CHECK(pool->idle_count() == 0);
+        CHECK(pool->busy_count() == 1);
+        CHECK(pool->waiting_count() == 0);
+        granted = true;
+    });
+    return_direct(pool, k, stream);
+    CHECK_FALSE(granted);
+    CHECK(pool->idle_count() == 1);
+    CHECK(pool->busy_count() == 0);
+    CHECK(pool->waiting_count() == 1);
+    pool->clear_idle();
+    CHECK(granted);
+    CHECK_FALSE(stream->open_);
+}
 
 // ---- Basic acquire: capacity exists, no idle connection -> NotFound --------
 

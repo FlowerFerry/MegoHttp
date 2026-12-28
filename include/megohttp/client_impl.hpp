@@ -357,6 +357,7 @@ namespace megohttp {
             // A reservation exists before DNS and is independent of the stream.
             bool pool_reserved{false};
             bool pooled_clean{false};
+            bool pool_io_pending{false};
 
             void release_attempt(bool reuse) {
                 // Invalidate callbacks already queued by a previous attempt,
@@ -372,7 +373,14 @@ namespace megohttp {
                     PooledConnection pc;
                     pc.key = pool_key;
                     pc.stream = std::move(stream);
-                    pool->put(std::move(pc), reuse && pooled_clean);
+                    // Both TCP backends only update is_open() on I/O or local
+                    // close. The Client owns this stream exclusively. Exclude
+                    // layered transports, overlapping sends and prior attempts
+                    // whose callbacks could still be outstanding.
+                    const bool stable = attempt_generation == 1 && !pool_io_pending &&
+                        !expect_continue_sent && pool_key.scheme == "http" &&
+                        pool_key.proxy_type.empty();
+                    pool->put_impl(std::move(pc), reuse && pooled_clean, stable);
                 } else {
                     if (pool) pool->cancel_wait(this);
                     if (stream) stream->async_close(nullptr);
@@ -381,6 +389,7 @@ namespace megohttp {
                 tls_stream.reset();
                 proxy_tls_stream.reset();
                 pooled_clean = false;
+                pool_io_pending = false;
             }
 
             // Proxy routing (S5.4). `proxy` is the decision resolved once in
@@ -1765,6 +1774,7 @@ namespace megohttp {
                 if (state_->pool_reserved) {
                     const bool framed_fully = parser_->leftover_offset() == 0;
                     state_->pooled_clean = framed_fully && !head_connection_close_;
+                    state_->pool_io_pending = reading_ || send_stage_active_;
                 }
 
                 // A retryable STATUS is a completed response, so it arrives here
