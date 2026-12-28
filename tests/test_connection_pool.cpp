@@ -152,7 +152,7 @@ TEST_CASE("an opaque stream closing silently still frees capacity on an unrelate
     auto ex = std::make_shared<ManualExecutor>();
     PoolOptions opts;
     opts.max_total_connections = 2;
-    opts.idle_timeout = Duration::zero();
+    opts.idle_timeout = megohttp::Duration::zero();
     auto pool = std::make_shared<ConnectionPool>(ex, opts);
     auto a = key_for("a", 80), b = key_for("b", 80), c = key_for("c", 80);
     auto external = std::make_shared<DummyStream>(), direct = std::make_shared<DummyStream>();
@@ -182,7 +182,7 @@ TEST_CASE("possibly active client streams are rechecked before reserving another
     auto ex = std::make_shared<ManualExecutor>();
     PoolOptions opts;
     opts.max_total_connections = 1;
-    opts.idle_timeout = Duration::zero();
+    opts.idle_timeout = megohttp::Duration::zero();
     auto pool = std::make_shared<ConnectionPool>(ex, opts);
     detail::RequestState request;
     request.pool = pool;

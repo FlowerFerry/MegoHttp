@@ -362,7 +362,7 @@ struct UploadLoop final : Executor {
     }
     bool is_in_loop_thread() const noexcept override { return false; }
     TimePoint now() const noexcept override { return clock; }
-    std::shared_ptr<Timer> schedule_after(Duration d, std::function<void()> fn) override {
+    std::shared_ptr<Timer> schedule_after(megohttp::Duration d, std::function<void()> fn) override {
         if (d == std::chrono::milliseconds(10)) ++polls;
         else timeout = [this, due = clock + d, fn = std::move(fn)] {
             clock = due;
@@ -394,8 +394,8 @@ TEST_CASE("FileSource wakes a waiting upload without a polling timer",
     auto state = std::make_shared<detail::RequestState>();
     state->stream = stream;
     state->executor = loop;
-    state->options.send_timeout = Duration::zero();
-    state->options.recv_timeout = Duration::zero();
+    state->options.send_timeout = megohttp::Duration::zero();
+    state->options.recv_timeout = megohttp::Duration::zero();
     int completions = 0;
     Error error;
     state->on_complete = [&](Result<Response> r) {
@@ -495,7 +495,7 @@ TEST_CASE("FileSource wakes a waiting upload without a polling timer",
         auto next = std::make_shared<detail::RequestState>();
         next->executor = loop;
         next->stream = stream;
-        next->options.recv_timeout = Duration::zero();
+        next->options.recv_timeout = megohttp::Duration::zero();
         REQUIRE(source->attach_to(next->request));
         auto retry = std::make_shared<detail::Exchange>(next);
         retry->send_body_streaming();
