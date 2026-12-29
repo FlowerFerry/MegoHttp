@@ -18,6 +18,7 @@
 #include <new>
 #include <chrono>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -1595,6 +1596,30 @@ TEST_CASE("future request returns the response", "[client][future]") {
     srv.stop();
 }
 
+TEST_CASE("public future reads and copies keep independent responses",
+          "[client][future][sync-transfer]") {
+    TinyHttpServer srv;
+    REQUIRE(srv.start());
+    Client client;
+    const string url = string("http://127.0.0.1:") + format("{}", srv.port()) + "/";
+    auto op = client.get(url);
+    auto other = op;
+    auto first = op.wait_for(std::chrono::seconds(5));
+    REQUIRE(first.has_value());
+    REQUIRE(first->has_value());
+    auto second = other.get();
+    auto third = op.get();
+    REQUIRE(second.has_value());
+    REQUIRE(third.has_value());
+    CHECK(op.valid());
+    CHECK(other.is_ready());
+    CHECK(to_string(first->value().body_text()) == "Hello from TinyHttpServer");
+    CHECK(second->body_bytes() == first->value().body_bytes());
+    CHECK(third->body_bytes() == second->body_bytes());
+    CHECK(second->body_bytes().data() != first->value().body_bytes().data());
+    CHECK(third->body_bytes().data() != second->body_bytes().data());
+}
+
 TEST_CASE("future request can be cancelled", "[client][future]") {
     auto res = std::make_shared<ControlledResolver>();
     ClientOptions o;
@@ -1657,6 +1682,105 @@ TEST_CASE("sync request returns the response", "[client][sync]") {
 
     client.shutdown();
     srv.stop();
+}
+
+TEST_CASE("sync request transfers the completed response without copying its storage",
+          "[client][sync][sync-transfer]") {
+    // HEAD isolates the transfer from TCP fragmentation and body capacity.
+    TinyHeadServer srv;
+    REQUIRE(srv.start());
+    Client client;
+    const string url = string("http://127.0.0.1:") + format("{}", srv.port()) + "/";
+    Request req(Method::Head, url);
+    // The buffered response moves this nonempty vector from the head callback
+    // through completion. A deep copy must allocate while the source is live.
+    // Keep only the address as an integer, never a view into callback storage.
+    std::uintptr_t fields = 0;
+    req.set_head_callback([&](const ResponseHead& head) {
+        fields = reinterpret_cast<std::uintptr_t>(head.headers.fields().data());
+    });
+    auto result = client.request_sync(req);
+    REQUIRE(result.has_value());
+    CHECK(result->head().status_code == 200);
+    CHECK(result->body_bytes().empty());
+    // HEAD has no framed body, but the advertised header must survive.
+    const auto advertised = result->head().headers.get("content-length");
+    REQUIRE(advertised.has_value());
+    CHECK(*advertised == "5");
+    REQUIRE_FALSE(result->head().headers.fields().empty());
+    REQUIRE(fields != 0);
+    CHECK(reinterpret_cast<std::uintptr_t>(result->head().headers.fields().data()) == fields);
+}
+
+TEST_CASE("sync and public futures handle immediate rejection after shutdown",
+          "[client][sync][future][sync-transfer]") {
+    Client client;
+    client.shutdown();
+    auto result = client.get_sync("http://example.test/");
+    REQUIRE_FALSE(result);
+    CHECK(result.error().code() == ErrorCode::Cancelled);
+    CHECK(result.error().phase() == ErrorPhase::None);
+
+    auto op = client.get("http://example.test/");
+    REQUIRE(op.is_ready());
+    for (int i = 0; i < 2; ++i) {
+        auto rejected = op.get();
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().code() == result.error().code());
+        CHECK(rejected.error().phase() == result.error().phase());
+        CHECK(rejected.error().message() == result.error().message());
+    }
+}
+
+TEST_CASE("a sync caller does not retain the growth slack of a fragmented body",
+          "[client][sync][sync-transfer]") {
+    PacedHttpServer srv;
+    REQUIRE(srv.start());
+    Client client;
+    const string url = string("http://127.0.0.1:") + format("{}", srv.port()) + "/";
+    auto result = client.get_sync(url);
+    REQUIRE(result.has_value());
+    const auto& body = result->body_bytes();
+    REQUIRE(body.size() == 64);
+    for (size_t i = 0; i < body.size(); ++i) {
+        REQUIRE(body[i] == static_cast<uint8_t>('a' + (i % 16)));
+    }
+    // Compare with the capacity a copy would retain on this standard library.
+    CHECK(body.capacity() <= std::vector<uint8_t>(body).capacity());
+}
+
+TEST_CASE("sync buffering only uses a bounded plain length on necessary growth",
+          "[client][sync][sync-transfer]") {
+    const uint8_t data[64]{};
+    ResponseHead head;
+    head.content_length = 64;
+    SECTION("nearby length ends the last growth at the actual body size") {
+        detail::BufferSink sink(std::move(head), 64);
+        REQUIRE(sink.append(data, 48, true));
+        REQUIRE(sink.append(data, 1, true));
+        REQUIRE(sink.append(data, 15, true));
+        CHECK_FALSE(sink.append(data, 1, true));
+        auto response = sink.finish();
+        CHECK(response.body_bytes().size() == 64);
+        CHECK(response.body_bytes().capacity() == std::vector<uint8_t>(64).capacity());
+    }
+    SECTION("a large declaration cannot force allocation for a small prefix") {
+        head.content_length = 16 * 1024 * 1024;
+        detail::BufferSink sink(std::move(head), 0);
+        REQUIRE(sink.append(data, 1, true));
+        REQUIRE(sink.append(data, 1, true));
+        CHECK(sink.finish().body_bytes().capacity() < 1024);
+    }
+    SECTION("encoded lengths do not control decoded storage or override the cap") {
+        head.content_encoding = string("gzip");
+        detail::BufferSink sync(head, 50), normal(head, 50);
+        for (auto* sink : {&sync, &normal}) {
+            REQUIRE(sink->append(data, 48, sink == &sync));
+            REQUIRE(sink->append(data, 1, sink == &sync));
+            CHECK_FALSE(sink->append(data, 2, sink == &sync));
+        }
+        CHECK(sync.finish().body_bytes().capacity() == normal.finish().body_bytes().capacity());
+    }
 }
 
 TEST_CASE("sync request reports errors synchronously", "[client][sync]") {

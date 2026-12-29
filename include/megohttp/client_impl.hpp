@@ -19,6 +19,7 @@
 #include <megohttp/content_encoder.hpp>
 #include <megohttp/file_source.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -66,8 +67,22 @@ namespace megohttp {
                 : head_(std::move(head)), cap_(cap) {}
 
             // Returns false when the cap is exceeded.
-            bool append(const uint8_t* data, size_t size) {
+            bool append(const uint8_t* data, size_t size, bool synchronous) {
                 if (cap_ != 0 && body_.size() + size > cap_) return false;
+                // A sync caller can keep this buffer. Only trim a growth step
+                // already required by received bytes, never allocate up front
+                // from Content-Length. Encoded lengths do not bound decoded data.
+                if (synchronous && !body_.empty() && size > body_.capacity() - body_.size() &&
+                    head_.content_length && !head_.content_encoding && !head_.is_chunked) {
+                    const auto length = *head_.content_length;
+                    // At most 50% beyond the bytes already buffered, or just
+                    // the incoming bytes if this is the last chunk.
+                    if (length >= body_.size() + size && length <= body_.max_size() &&
+                        (cap_ == 0 || length <= cap_) &&
+                        length - body_.size() <= (std::max)(size, body_.size() / 2)) {
+                        body_.reserve(static_cast<size_t>(length));
+                    }
+                }
                 body_.insert(body_.end(), data, data + size);
                 return true;
             }
@@ -264,6 +279,7 @@ namespace megohttp {
             Client::ResponseCallback on_complete;
 
             std::atomic<bool> finished{false};
+            bool synchronous{false};
             std::shared_ptr<Timer> total_timer;
             std::shared_ptr<Timer> dns_timer;
             CancelHandle dns_cancel;
@@ -1583,7 +1599,7 @@ namespace megohttp {
                 // the sink is invoked per chunk, so delivery is immediate.
                 if (size > 0 && body_sink_) state_->body_delivered = true;
                 if (buffer_sink_) {
-                    if (!buffer_sink_->append(data, size)) {
+                    if (!buffer_sink_->append(data, size, state_->synchronous)) {
                         return Error{ErrorCode::HttpBodyTooLarge, ErrorPhase::Receive,
                                      string("response body exceeded max_response_body")};
                     }
@@ -2329,13 +2345,15 @@ namespace megohttp {
                     Client::ResponseCallback on_complete,
                     const CancelHandle& handle,
                     std::shared_ptr<CancelState> cancel_state,
-                    const ClientOptions* opt_override = nullptr) {
+                    const ClientOptions* opt_override = nullptr,
+                    bool synchronous = false) {
             auto st = std::make_shared<detail::RequestState>();
             st->self_hold = st;
             st->executor = executor;
             st->resolver = resolver;
             st->cookie_jar = options.cookie_jar;
             st->options = opt_override ? *opt_override : options;
+            st->synchronous = synchronous;
             st->pool = pool;
 
             // A streaming BodySink must have a BodySinkFlow. The sink's false
@@ -3740,6 +3758,11 @@ namespace megohttp {
     }
 
     inline CancelHandle Client::request(const Request& req, ResponseCallback on_complete) {
+        return start_request(req, std::move(on_complete), false);
+    }
+
+    inline CancelHandle Client::start_request(const Request& req, ResponseCallback on_complete,
+                                             bool synchronous) {
         auto state = std::make_shared<CancelState>(impl_->executor);
         CancelHandle handle(state);
         // SYNCHRONOUS REJECTION -- this callback runs on the CALLING thread, not
@@ -3760,7 +3783,7 @@ namespace megohttp {
             }
             return handle;
         }
-        impl_->submit(req, std::move(on_complete), handle, state);
+        impl_->submit(req, std::move(on_complete), handle, state, nullptr, synchronous);
         return handle;
     }
 
