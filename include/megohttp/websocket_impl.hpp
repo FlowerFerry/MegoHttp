@@ -224,9 +224,17 @@ namespace megohttp {
 
     namespace ws_detail {
 
+#if defined(MGHTTP_INTERNAL_TESTING) && MGHTTP_INTERNAL_TESTING
+        // Both the whole-message and incremental validators check sequences here.
+        inline thread_local size_t utf8_sequence_checks = 0;
+#endif
+
         // Returns the number of bytes consumed by one valid sequence, or 0 if
         // the sequence starting at p is invalid. `avail` bounds the read.
         inline size_t utf8_seq_len(const uint8_t* p, size_t avail) {
+#if defined(MGHTTP_INTERNAL_TESTING) && MGHTTP_INTERNAL_TESTING
+            ++utf8_sequence_checks;
+#endif
             if (avail == 0) return 0;
             const uint8_t c = p[0];
             size_t len;
