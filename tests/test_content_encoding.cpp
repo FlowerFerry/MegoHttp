@@ -11,9 +11,12 @@
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -152,6 +155,27 @@ string to_owning(const std::string& s) { return string(s.c_str(), s.size()); }
 std::string url_for(uint16_t port) {
     return "http://127.0.0.1:" + std::to_string(port) + "/encoded";
 }
+
+#if MEGOHTTP_HAS_GZIP
+std::string gzip_response(const std::vector<uint8_t>& wire, bool chunked) {
+    std::string full = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n";
+    const auto* data = reinterpret_cast<const char*>(wire.data());
+    if (!chunked) {
+        full += "Content-Length: " + std::to_string(wire.size()) + "\r\n\r\n";
+        full.append(data, wire.size());
+        return full;
+    }
+    full += "Transfer-Encoding: chunked\r\n\r\n";
+    // Seven-byte HTTP chunks cut across gzip headers, data and trailers.
+    for (size_t i = 0; i < wire.size(); i += 7) {
+        const size_t n = std::min<size_t>(7, wire.size() - i);
+        full += std::to_string(n) + "\r\n"; // 1..7 are also hex digits
+        full.append(data + i, n);
+        full += "\r\n";
+    }
+    return full + "0\r\n\r\n";
+}
+#endif
 
 } // namespace
 
@@ -311,6 +335,126 @@ TEST_CASE("a streamed gzip response delivers decoded bytes to the sink",
     SUCCEED("gzip not compiled in");
 #endif
 }
+
+#if MEGOHTTP_HAS_GZIP
+TEST_CASE("the streaming client validates all gzip members before reporting success",
+          "[content][client][gzip][members]") {
+    const bool chunked = GENERATE(false, true);
+    const bool two_members = GENERATE(false, true);
+    CAPTURE(chunked, two_members);
+    const std::string raw = "{\"data\":[{\"id\":\"" + std::string(1000, 'a') + "\"}]}";
+    REQUIRE(raw.size() == 1020);
+    auto wire = gzip_compress(two_members ? raw.substr(0, 510) : raw);
+    REQUIRE(wire.size() > 8);
+    if (two_members) {
+        const auto second = gzip_compress(raw.substr(510));
+        REQUIRE(second.size() > 8);
+        wire.insert(wire.end(), second.begin(), second.end());
+    }
+
+    ClientOptions opts;
+    ErrorCode expected = ErrorCode::Success;
+    SECTION("complete body") {
+        opts.decoder_limits.max_wire_bytes = wire.size();
+        opts.decoder_limits.max_decoded_bytes = raw.size();
+    }
+    SECTION("last member trailer truncated") {
+        wire.resize(wire.size() - 6);
+        expected = ErrorCode::ContentDecodingFailed;
+    }
+    SECTION("last member CRC mismatch") {
+        wire[wire.size() - 8] ^= 1;
+        expected = ErrorCode::ContentDecodingFailed;
+    }
+    SECTION("cumulative wire limit") {
+        opts.decoder_limits.max_wire_bytes = wire.size() - 1;
+        expected = ErrorCode::ContentDecodingResourceExceeded;
+    }
+    SECTION("cumulative decoded limit") {
+        opts.decoder_limits.max_decoded_bytes = two_members ? raw.size() - 1 : 20;
+        expected = ErrorCode::ContentDecodingResourceExceeded;
+    }
+
+    EncodedServer srv;
+    REQUIRE(srv.start());
+    srv.set_full_response(gzip_response(wire, chunked));
+    Request req(Method::Get, to_owning(url_for(srv.port())));
+    req.set_decode_response_body(true);
+    req.headers().set("Accept-Encoding", "gzip");
+    std::string collected;
+    int completions = 0;
+    ErrorCode terminal = ErrorCode::Unknown;
+    req.set_body_sink([&](string_view chunk) {
+        collected.append(chunk.data(), chunk.size());
+        return true;
+    }, [&](VoidResult result) {
+        ++completions;
+        terminal = result ? ErrorCode::Success : result.error().code();
+    }, std::make_shared<Request::BodySinkFlow>());
+
+    Client c(opts);
+    auto r = c.request_sync(req);
+    CHECK(completions == 1);
+    CHECK(terminal == expected);
+    if (expected != ErrorCode::Success) {
+        REQUIRE_FALSE(r);
+        CHECK(r.error().code() == expected);
+        CHECK(collected.size() <= opts.decoder_limits.max_decoded_bytes);
+    } else {
+        REQUIRE(r);
+        CHECK(r.value().head().is_chunked == chunked);
+        CHECK(r.value().body_decoded());
+        CHECK(r.value().wire_body_length() == wire.size());
+        CHECK_FALSE(r.value().body_is_buffered());
+        CHECK(r.value().decoded_body_length() == 0);
+        REQUIRE(collected.size() == raw.size());
+        CHECK(collected == raw);
+    }
+}
+
+TEST_CASE("a paused gzip download can resume or cancel between members",
+          "[content][client][gzip][members][backpressure]") {
+    const bool cancel = GENERATE(false, true);
+    CAPTURE(cancel);
+    auto wire = gzip_compress("first");
+    const auto second = gzip_compress("second");
+    wire.insert(wire.end(), second.begin(), second.end());
+    EncodedServer srv;
+    REQUIRE(srv.start());
+    srv.set_full_response(gzip_response(wire, false));
+    Request req(Method::Get, to_owning(url_for(srv.port())));
+    auto flow = std::make_shared<Request::BodySinkFlow>();
+    std::string collected;
+    std::atomic<int> completions{0};
+    ErrorCode terminal = ErrorCode::Unknown;
+    req.set_body_sink([&](string_view chunk) {
+        collected.append(chunk.data(), chunk.size());
+        return collected.size() != 5;
+    }, [&](VoidResult result) {
+        terminal = result ? ErrorCode::Success : result.error().code();
+        ++completions;
+    }, flow);
+
+    std::promise<ErrorCode> done;
+    auto result = done.get_future();
+    Client c;
+    auto handle = c.request(req, [&](Result<Response> r) {
+        done.set_value(r ? ErrorCode::Success : r.error().code());
+    });
+    for (int i = 0; i < 400 && !flow->is_paused(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(flow->is_paused());
+    CHECK(completions.load() == 0);
+    if (cancel) handle.cancel();
+    else flow->resume();
+    REQUIRE(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    const auto expected = cancel ? ErrorCode::Cancelled : ErrorCode::Success;
+    CHECK(result.get() == expected);
+    CHECK(completions.load() == 1);
+    CHECK(terminal == expected);
+    CHECK(collected == (cancel ? "first" : "firstsecond"));
+}
+#endif
 
 TEST_CASE("an unknown content coding is rejected",
           "[content][client][gzip]") {
