@@ -281,6 +281,15 @@ req.set_body_sink([](megohttp::string_view) { return true; },
 client.request_sync(req);
 ```
 
+With response decoding enabled, MegoHttp decodes all concatenated gzip members
+in order, regardless of HTTP chunk boundaries. Wire and decoded byte limits
+apply to the whole response. A sink can receive data before the member's
+trailer is checked, so check the completion result for truncation or corruption.
+
+`Response::wire_body_length()` counts body bytes before content decoding.
+`decoded_body_length()` reports the size of `body_bytes()`, which is zero for
+a streamed response. To measure bytes delivered to a sink, sum its chunk sizes.
+
 Request trailers (chunked upload only, i.e. `BodySource`; sent in the
 terminating chunk):
 

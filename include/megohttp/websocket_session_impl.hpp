@@ -41,7 +41,7 @@ namespace megohttp {
         VoidResult on_control(const WsFrame& f) override { return session_.on_frame(f); }
         VoidResult on_message(WsMessageType t, const byte_buffer& p,
                               bool compressed) override {
-            return session_.on_message(t, p, compressed);
+            return session_.handle_message(t, p, compressed, this);
         }
         bool wants_incremental_messages() const override {
             return session_.has_incremental_receive();
@@ -1356,11 +1356,15 @@ namespace megohttp {
     inline VoidResult WebSocketSession::on_message(WsMessageType type,
                                                    const byte_buffer& payload,
                                                    bool compressed) {
+        return handle_message(type, payload, compressed, nullptr);
+    }
+
+    inline VoidResult WebSocketSession::handle_message(
+        WsMessageType type, const byte_buffer& payload, bool compressed,
+        const WsFrameDecoder::Callbacks* source) {
         if (!compressed) {
-            // Uncompressed path: no inflation, but the size and UTF-8 rules are
-            // identical, so it goes through the same validators. The decoded
-            // limit applies here too: a peer must not bypass it by choosing not
-            // to compress (wire == decoded for this message).
+            // The decoder enforces the wire limit. The decoded limit can be
+            // smaller, even when wire and decoded bytes are identical.
             const size_t decoded_limit =
                 websocket_session_detail::decoded_message_limit(opts_);
             if (decoded_limit != 0 && payload.size() > decoded_limit) {
@@ -1369,7 +1373,9 @@ namespace megohttp {
                 report_error(e);
                 return e;
             }
-            if (type == WsMessageType::Text) {
+            // Our decoder validates the reassembled text before calling its
+            // private bridge. Direct calls and other bridges have no such guarantee.
+            if (type == WsMessageType::Text && source != decoder_cbs_.get()) {
                 WsUtf8Validator v;
                 if (!v.feed(payload.data(), payload.size()) || !v.complete()) {
                     const Error e{ErrorCode::WsUtf8Invalid, ErrorPhase::TargetProtocol,

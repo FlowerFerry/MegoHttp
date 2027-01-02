@@ -196,6 +196,11 @@ foreach(test_src IN LISTS MGHTTP_TEST_SOURCES)
     endif()
 endforeach()
 
+# The client regression cases exceed the COFF section limit under MSVC ASan.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(test_client PRIVATE /bigobj)
+endif()
+
 # Multi-TU link test: proves every non-template definition in the headers is
 # inline. Two TUs that use the same headers must link together.
 # Not a Catch2 binary: it has its own main() and only checks linkage.

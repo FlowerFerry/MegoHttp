@@ -15,12 +15,15 @@
 
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <chrono>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #   include <winsock2.h>
@@ -52,25 +55,36 @@ static bool wait_until(F pred, int max_ms = 5000) {
 // A tiny blocking HTTP/1.1 server that always returns a 200 with a known body.
 class TinyHttpServer {
 public:
-    bool start() {
+    bool start(int family = AF_INET, uint16_t port = 0) {
 #if defined(_WIN32)
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-        sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        sock_ = ::socket(family, SOCK_STREAM, 0);
         if (sock_ == INVALID_SOCKET) return false;
         int one = 1;
         setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR,
                    reinterpret_cast<const char*>(&one), sizeof one);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        if (::bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return false;
+        if (family == AF_INET6) {
+            sockaddr_in6 addr{};
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr = in6addr_loopback;
+            addr.sin6_port = htons(port);
+            if (::bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return false;
+            socklen_t len = sizeof addr;
+            if (::getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return false;
+            port_ = ntohs(addr.sin6_port);
+        } else {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(port);
+            if (::bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return false;
+            socklen_t len = sizeof addr;
+            if (::getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return false;
+            port_ = ntohs(addr.sin_port);
+        }
         if (::listen(sock_, 8) != 0) return false;
-        socklen_t len = sizeof addr;
-        if (::getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return false;
-        port_ = ntohs(addr.sin_port);
         thread_ = std::thread([this] { serve(); });
         return true;
     }
@@ -94,9 +108,9 @@ public:
             ::shutdown(sock_, SHUT_RDWR);
             ::close(sock_);
 #endif
-            sock_ = INVALID_SOCKET;
         }
         if (thread_.joinable()) thread_.join();
+        sock_ = INVALID_SOCKET;
     }
 
     ~TinyHttpServer() { stop(); }
@@ -105,10 +119,9 @@ private:
     void serve() {
         for (;;) {
             if (stop_.load()) return;
-            sockaddr_in peer{};
-            socklen_t plen = sizeof peer;
-            auto c = ::accept(sock_, reinterpret_cast<sockaddr*>(&peer), &plen);
+            auto c = ::accept(sock_, nullptr, nullptr);
             if (c == INVALID_SOCKET) return;
+            ++accepted_;
             // Read the request head, then Content-Length bytes of body. Record what
             // actually arrived so a test can assert the body was sent.
             char buf[8192];
@@ -163,7 +176,7 @@ private:
                 "Connection: close\r\n"
                 "\r\n"
                 "Hello from TinyHttpServer";
-            ::send(c, resp, static_cast<int>(std::strlen(resp)), 0);
+            if (head_complete) ::send(c, resp, static_cast<int>(std::strlen(resp)), 0);
 #if defined(_WIN32)
             closesocket(c);
 #else
@@ -182,8 +195,10 @@ private:
     std::atomic<bool> stop_{false};
     std::thread thread_;
     std::atomic<size_t> body_seen_{0};
+    std::atomic<int> accepted_{0};
 
 public:
+    int accepted() const noexcept { return accepted_.load(); }
     size_t body_seen() const noexcept { return body_seen_.load(); }
 
     // The first line the server received, captured so a test can assert on the
@@ -869,6 +884,195 @@ TEST_CASE("post sends body", "[client]") {
 }
 
 
+namespace {
+
+// Hold the queued callbacks separately from their handles: a cancelled alarm
+// can already be in the executor's queue when a new stage starts.
+struct IdleLoop final : Executor {
+    struct Handle final : Timer {
+        bool cancelled{false};
+        void cancel() override { cancelled = true; }
+        bool is_cancelled() const noexcept override { return cancelled; }
+    };
+    struct Event {
+        megohttp::Duration delay;
+        std::shared_ptr<Handle> handle;
+        std::function<void()> callback;
+    };
+    explicit IdleLoop(std::vector<Event>& events) : events(events) {}
+    std::vector<Event>& events;
+    TimePoint clock{};
+    bool reject{false};
+    bool throw_on_schedule{false};
+    TimePoint now() const noexcept override { return clock; }
+    bool is_in_loop_thread() const noexcept override { return true; }
+    void post(std::function<void()>) override { FAIL("unexpected post"); }
+    std::shared_ptr<Timer> schedule_after(megohttp::Duration d,
+                                          std::function<void()> fn) override {
+        if (throw_on_schedule) throw std::bad_alloc{};
+        if (reject) return {};
+        auto handle = std::make_shared<Handle>();
+        events.push_back({d, handle, std::move(fn)});
+        return handle;
+    }
+    void fire(size_t index) {
+        REQUIRE(index < events.size());
+        auto fn = std::move(events[index].callback);
+        REQUIRE(fn);
+        fn();
+    }
+};
+
+} // namespace
+
+TEST_CASE("idle alarms follow the last progress without one timer per chunk",
+          "[client][timeout][idle-alarm]") {
+    using namespace std::chrono_literals;
+    std::vector<IdleLoop::Event> events;
+    auto loop = std::make_shared<IdleLoop>(events);
+    auto state = std::make_shared<detail::RequestState>();
+    state->executor = loop;
+    state->options.send_timeout = state->options.recv_timeout = 100ms;
+    int calls = 0;
+    Error error;
+    state->on_complete = [&](Result<Response> r) {
+        ++calls;
+        if (!r) error = r.error();
+    };
+    auto exchange = std::make_shared<detail::Exchange>(state);
+
+    SECTION("write progress advances only the idle deadline") {
+        exchange->arm_send_timer();
+        for (int i = 0; i < 64; ++i) {
+            loop->clock += 1ms;
+            exchange->rearm_send_timer();
+        }
+        REQUIRE(events.size() == 1);
+        CHECK_FALSE(events[0].handle->is_cancelled());
+        loop->clock += 36ms;
+        loop->fire(0);
+        CHECK(calls == 0);
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay == 64ms);
+        loop->clock += 64ms;
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutSend);
+        CHECK(error.phase() == ErrorPhase::Send);
+    }
+    SECTION("read progress, late dispatch and more progress during the remainder") {
+        exchange->arm_recv_timer();
+        loop->clock += 70ms;
+        exchange->rearm_recv_timer();
+        REQUIRE(events.size() == 1);
+        loop->clock += 46ms;
+        loop->fire(0);
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay == 54ms);
+        loop->clock += 40ms;
+        exchange->rearm_recv_timer();
+        loop->clock += 14ms;
+        loop->fire(1);
+        REQUIRE(events.size() == 3);
+        CHECK(events[2].delay == 86ms);
+        CHECK(calls == 0);
+        loop->clock += 91ms;
+        loop->fire(2);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+        CHECK(error.phase() == ErrorPhase::Receive);
+    }
+    SECTION("a queued alarm cannot expire a resumed receive interval") {
+        exchange->arm_recv_timer();
+        loop->clock += 90ms;
+        exchange->pause_recv_timer();
+        REQUIRE(events.size() == 1);
+        CHECK(events[0].handle->is_cancelled());
+        loop->clock += 1s;
+        exchange->rearm_recv_timer();
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay == 100ms);
+        loop->fire(0);
+        CHECK(calls == 0);
+        loop->clock += 100ms;
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+    }
+    SECTION("progress after 100 Continue cannot extend the other direction") {
+        exchange->arm_send_timer();
+        exchange->arm_recv_timer();
+        loop->clock += 70ms;
+        exchange->rearm_send_timer();
+        REQUIRE(events.size() == 2);
+        loop->clock += 30ms;
+        loop->fire(0);
+        REQUIRE(events.size() == 3);
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+        CHECK(events[2].handle->is_cancelled());
+        loop->clock += 70ms;
+        loop->fire(2);
+        CHECK(calls == 1);
+    }
+    SECTION("a timer dispatched before its deadline cannot fail the request") {
+        exchange->arm_recv_timer();
+        loop->clock += 99500us;
+        loop->fire(0);
+        REQUIRE(calls == 0);
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].delay >= 500us);
+        CHECK(events[1].delay <= 1ms);
+        loop->clock += events[1].delay;
+        loop->fire(1);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+    }
+    SECTION("an expired attempt cannot time out the next request") {
+        exchange->arm_send_timer();
+        state->release_attempt(false);
+        loop->clock += 1s;
+        loop->fire(0);
+        CHECK(calls == 0);
+        CHECK(events.size() == 1);
+    }
+    SECTION("no handle on initial scheduling failure permits another attempt") {
+        loop->reject = true;
+        exchange->arm_recv_timer();
+        loop->reject = false;
+        exchange->rearm_recv_timer();
+        REQUIRE(events.size() == 1);
+        loop->clock += 100ms;
+        loop->fire(0);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::TimeoutRecv);
+    }
+    SECTION("failure to schedule the remaining interval cannot silently drop the timeout") {
+        exchange->arm_send_timer();
+        loop->clock += 50ms;
+        exchange->rearm_send_timer();
+        SECTION("executor returns no handle") { loop->reject = true; }
+        SECTION("executor throws") { loop->throw_on_schedule = true; }
+        loop->clock += 50ms;
+        loop->fire(0);
+        CHECK(calls == 1);
+        CHECK(error.code() == ErrorCode::Unknown);
+        CHECK(error.phase() == ErrorPhase::Send);
+    }
+    SECTION("disabled and disarmed stages stay inactive") {
+        state->options.send_timeout = state->options.recv_timeout = 0ms;
+        exchange->arm_send_timer();
+        exchange->arm_recv_timer();
+        CHECK(events.empty());
+        exchange->disarm_send_timer();
+        exchange->disarm_recv_timer();
+        exchange->rearm_send_timer();
+        exchange->rearm_recv_timer();
+        CHECK(events.empty());
+    }
+}
+
 TEST_CASE("options validate rejects bad timeouts", "[client][timeout]") {
     SECTION("negative dns_timeout") {
         ClientOptions o;
@@ -1273,6 +1477,100 @@ TEST_CASE("ClientOptions carries the family preference through", "[client][famil
     REQUIRE(o.validate());
 }
 
+TEST_CASE("Client dials the preferred address family and retains the fallback",
+          "[client][family][family-race]") {
+    // Both loopbacks use the same port. Observe the actual TCP connections and
+    // request lines, without putting a timing threshold on the 250 ms stagger.
+    TinyHttpServer v4, v6;
+    REQUIRE(v4.start());
+    const auto port = v4.port();
+    if (!v6.start(AF_INET6, port)) SKIP("IPv6 loopback unavailable on the same port");
+
+    using Pref = ConnectOptions::FamilyPreference;
+    ClientOptions opts;
+    opts.total_timeout = std::chrono::seconds(5);
+    bool expect_v4 = false;
+#if MEGOHTTP_HAS_WEBSOCKET
+    bool upgrade = false;
+#endif
+    SECTION("default prefers IPv6") {}
+    SECTION("explicit IPv6") {
+        opts.family_preference = Pref::PreferIPv6;
+    }
+    SECTION("explicit IPv4") {
+        opts.family_preference = Pref::PreferIPv4;
+        expect_v4 = true;
+    }
+    SECTION("the proxy hop honors IPv4 and preserves the target") {
+        opts.family_preference = Pref::PreferIPv4;
+        expect_v4 = true;
+        opts.proxy.proxy.type = ProxyType::Http;
+        opts.proxy.proxy.host = string("proxy.test");
+        opts.proxy.proxy.port = port;
+    }
+    SECTION("IPv4 unavailable") {
+        opts.family_preference = Pref::PreferIPv4;
+        v4.stop();
+    }
+    SECTION("IPv6 unavailable") {
+        opts.family_preference = Pref::PreferIPv6;
+        v6.stop();
+        expect_v4 = true;
+    }
+#if MEGOHTTP_HAS_WEBSOCKET
+    SECTION("the separate WebSocket dialer also honors IPv4") {
+        opts.family_preference = Pref::PreferIPv4;
+        expect_v4 = true;
+        upgrade = true;
+    }
+#endif
+
+    auto addresses = parse_ip_literal("127.0.0.1", port);
+    auto ipv6 = parse_ip_literal("::1", port);
+    REQUIRE(addresses.size() == 1);
+    REQUIRE(ipv6.size() == 1);
+    addresses.push_back(ipv6.front());
+    opts.executor = detail::make_default_executor();
+    REQUIRE(opts.executor);
+    opts.resolver = std::make_shared<StaticResolver>(opts.executor, std::move(addresses));
+    Client client(opts);
+#if MEGOHTTP_HAS_WEBSOCKET
+    if (upgrade) {
+        // The server deliberately returns 200 to the upgrade. A single attempt
+        // is enough to observe which peer received the handshake.
+        auto ended = std::make_shared<std::atomic<bool>>(false);
+        WebSocketReconnectPolicy policy;
+        policy.enabled = false;
+        const auto url = format("ws://family.test:{}/family", port);
+        auto ws = client.open_websocket(to_view(url), {}, policy);
+        ws->on_session_end([ended](const Error*) { ended->store(true); });
+        CHECK(wait_until([&] { return ended->load(); }));
+        ws->terminate();
+    } else
+#endif
+    {
+        auto result = client.get_sync(opts.proxy.proxy.is_set()
+            ? string("http://family.test:8080/family")
+            : format("http://family.test:{}/family", port));
+        CHECK(result.has_value());
+        if (result) CHECK(result.value().head().status_code == 200);
+    }
+    client.shutdown();
+    detail::shutdown_executor(opts.executor);
+    v4.stop();
+    v6.stop();
+    // The stagger can expire while the loop is descheduled. A losing TCP
+    // connection is allowed, but only the winner may receive the request.
+    const auto& winner = expect_v4 ? v4 : v6;
+    const auto& other = expect_v4 ? v6 : v4;
+    CAPTURE(expect_v4, v4.accepted(), v6.accepted());
+    CHECK(winner.accepted() == 1);
+    CHECK(other.accepted() <= 1);
+    CHECK(other.request_line().empty());
+    CHECK(winner.request_line() == (opts.proxy.proxy.is_set()
+        ? "GET http://family.test:8080/family HTTP/1.1" : "GET /family HTTP/1.1"));
+}
+
 
 // ---------------------------------------------------------------------------
 // Future API (S2.7-01, S2.7-02)
@@ -1296,6 +1594,30 @@ TEST_CASE("future request returns the response", "[client][future]") {
 
     client.shutdown();
     srv.stop();
+}
+
+TEST_CASE("public future reads and copies keep independent responses",
+          "[client][future][sync-transfer]") {
+    TinyHttpServer srv;
+    REQUIRE(srv.start());
+    Client client;
+    const string url = string("http://127.0.0.1:") + format("{}", srv.port()) + "/";
+    auto op = client.get(url);
+    auto other = op;
+    auto first = op.wait_for(std::chrono::seconds(5));
+    REQUIRE(first.has_value());
+    REQUIRE(first->has_value());
+    auto second = other.get();
+    auto third = op.get();
+    REQUIRE(second.has_value());
+    REQUIRE(third.has_value());
+    CHECK(op.valid());
+    CHECK(other.is_ready());
+    CHECK(to_string(first->value().body_text()) == "Hello from TinyHttpServer");
+    CHECK(second->body_bytes() == first->value().body_bytes());
+    CHECK(third->body_bytes() == second->body_bytes());
+    CHECK(second->body_bytes().data() != first->value().body_bytes().data());
+    CHECK(third->body_bytes().data() != second->body_bytes().data());
 }
 
 TEST_CASE("future request can be cancelled", "[client][future]") {
@@ -1360,6 +1682,105 @@ TEST_CASE("sync request returns the response", "[client][sync]") {
 
     client.shutdown();
     srv.stop();
+}
+
+TEST_CASE("sync request transfers the completed response without copying its storage",
+          "[client][sync][sync-transfer]") {
+    // HEAD isolates the transfer from TCP fragmentation and body capacity.
+    TinyHeadServer srv;
+    REQUIRE(srv.start());
+    Client client;
+    const string url = string("http://127.0.0.1:") + format("{}", srv.port()) + "/";
+    Request req(Method::Head, url);
+    // The buffered response moves this nonempty vector from the head callback
+    // through completion. A deep copy must allocate while the source is live.
+    // Keep only the address as an integer, never a view into callback storage.
+    std::uintptr_t fields = 0;
+    req.set_head_callback([&](const ResponseHead& head) {
+        fields = reinterpret_cast<std::uintptr_t>(head.headers.fields().data());
+    });
+    auto result = client.request_sync(req);
+    REQUIRE(result.has_value());
+    CHECK(result->head().status_code == 200);
+    CHECK(result->body_bytes().empty());
+    // HEAD has no framed body, but the advertised header must survive.
+    const auto advertised = result->head().headers.get("content-length");
+    REQUIRE(advertised.has_value());
+    CHECK(*advertised == "5");
+    REQUIRE_FALSE(result->head().headers.fields().empty());
+    REQUIRE(fields != 0);
+    CHECK(reinterpret_cast<std::uintptr_t>(result->head().headers.fields().data()) == fields);
+}
+
+TEST_CASE("sync and public futures handle immediate rejection after shutdown",
+          "[client][sync][future][sync-transfer]") {
+    Client client;
+    client.shutdown();
+    auto result = client.get_sync("http://example.test/");
+    REQUIRE_FALSE(result);
+    CHECK(result.error().code() == ErrorCode::Cancelled);
+    CHECK(result.error().phase() == ErrorPhase::None);
+
+    auto op = client.get("http://example.test/");
+    REQUIRE(op.is_ready());
+    for (int i = 0; i < 2; ++i) {
+        auto rejected = op.get();
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().code() == result.error().code());
+        CHECK(rejected.error().phase() == result.error().phase());
+        CHECK(rejected.error().message() == result.error().message());
+    }
+}
+
+TEST_CASE("a sync caller does not retain the growth slack of a fragmented body",
+          "[client][sync][sync-transfer]") {
+    PacedHttpServer srv;
+    REQUIRE(srv.start());
+    Client client;
+    const string url = string("http://127.0.0.1:") + format("{}", srv.port()) + "/";
+    auto result = client.get_sync(url);
+    REQUIRE(result.has_value());
+    const auto& body = result->body_bytes();
+    REQUIRE(body.size() == 64);
+    for (size_t i = 0; i < body.size(); ++i) {
+        REQUIRE(body[i] == static_cast<uint8_t>('a' + (i % 16)));
+    }
+    // Compare with the capacity a copy would retain on this standard library.
+    CHECK(body.capacity() <= std::vector<uint8_t>(body).capacity());
+}
+
+TEST_CASE("sync buffering only uses a bounded plain length on necessary growth",
+          "[client][sync][sync-transfer]") {
+    const uint8_t data[64]{};
+    ResponseHead head;
+    head.content_length = 64;
+    SECTION("nearby length ends the last growth at the actual body size") {
+        detail::BufferSink sink(std::move(head), 64);
+        REQUIRE(sink.append(data, 48, true));
+        REQUIRE(sink.append(data, 1, true));
+        REQUIRE(sink.append(data, 15, true));
+        CHECK_FALSE(sink.append(data, 1, true));
+        auto response = sink.finish();
+        CHECK(response.body_bytes().size() == 64);
+        CHECK(response.body_bytes().capacity() == std::vector<uint8_t>(64).capacity());
+    }
+    SECTION("a large declaration cannot force allocation for a small prefix") {
+        head.content_length = 16 * 1024 * 1024;
+        detail::BufferSink sink(std::move(head), 0);
+        REQUIRE(sink.append(data, 1, true));
+        REQUIRE(sink.append(data, 1, true));
+        CHECK(sink.finish().body_bytes().capacity() < 1024);
+    }
+    SECTION("encoded lengths do not control decoded storage or override the cap") {
+        head.content_encoding = string("gzip");
+        detail::BufferSink sync(head, 50), normal(head, 50);
+        for (auto* sink : {&sync, &normal}) {
+            REQUIRE(sink->append(data, 48, sink == &sync));
+            REQUIRE(sink->append(data, 1, sink == &sync));
+            CHECK_FALSE(sink->append(data, 2, sink == &sync));
+        }
+        CHECK(sync.finish().body_bytes().capacity() == normal.finish().body_bytes().capacity());
+    }
 }
 
 TEST_CASE("sync request reports errors synchronously", "[client][sync]") {

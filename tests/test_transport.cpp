@@ -300,6 +300,89 @@ TEST_CASE("tcp connect and echo", "[transport]") {
     server.stop();
 }
 
+TEST_CASE("a zero-byte libuv read leaves the original read pending",
+          "[transport][zero-read]") {
+    EchoServer server;
+    REQUIRE(server.start());
+
+    // Drive the loop here so no socket event can race the injected callback.
+    uv_loop_t loop;
+    REQUIRE(uv_loop_init(&loop) == 0);
+    auto ex = UvExecutor::create_external(&loop);
+    ex->initialize_external_wake_handle();
+    auto pump_until = [&](auto done) {
+        return wait_until([&] {
+            uv_run(&loop, UV_RUN_NOWAIT);
+            return done();
+        });
+    };
+    auto target = parse_ip_literal("127.0.0.1", server.port()).front();
+    auto stream = std::make_shared<TcpStream>(ex, target);
+    bool connected = false;
+    stream->start([&](VoidResult r) { connected = r.has_value(); });
+    CHECK(pump_until([&] { return connected; }));
+
+    int calls = 0;
+    bool echoed = false, eof = false, reset = false, closed_read = false;
+    stream->async_read_some([&](Result<string_view> r) {
+        ++calls;
+        echoed = r && r.value() == string_view("x");
+        eof = r && r.value().empty();
+        reset = !r && r.error().code() == ErrorCode::ConnectionReset;
+        closed_read = !r && r.error().code() == ErrorCode::ConnectionClosed;
+    });
+
+    // Exercise the actual registered callback without relying on the OS to
+    // happen to report EAGAIN on a particular TCP segment boundary.
+    uv_handle_t* tcp = nullptr;
+    uv_walk(&loop, [](uv_handle_t* h, void* arg) {
+        if (h->type == UV_TCP) *static_cast<uv_handle_t**>(arg) = h;
+    }, &tcp);
+    auto* reader = reinterpret_cast<uv_stream_t*>(tcp);
+    auto inject = [&](ssize_t nread) {
+        if (!reader || !reader->read_cb || !reader->alloc_cb) {
+            FAIL_CHECK("the TCP read was not armed");
+            return;
+        }
+        uv_buf_t buf{};
+        reader->alloc_cb(tcp, 65536, &buf);
+        reader->read_cb(reader, nread, &buf);
+    };
+    inject(0);
+    CHECK(calls == 0);
+    CHECK(stream->is_open());
+    if (tcp) CHECK(uv_is_active(tcp));
+
+    bool close_pending = false;
+    SECTION("data arrives on the same read") {
+        stream->async_write(reinterpret_cast<const uint8_t*>("x"), 1, nullptr);
+        CHECK(pump_until([&] { return calls != 0; }));
+        CHECK(echoed);
+    }
+    SECTION("only UV_EOF delivers an empty view") {
+        inject(UV_EOF);
+        CHECK(eof);
+        CHECK_FALSE(stream->is_open());
+    }
+    SECTION("a reset remains an error") {
+        inject(UV_ECONNRESET);
+        CHECK(reset);
+        CHECK_FALSE(stream->is_open());
+    }
+    SECTION("local close completes the pending read") {
+        close_pending = true;
+    }
+
+    bool closed = false;
+    stream->async_close([&] { closed = true; });
+    CHECK(pump_until([&] { return closed; }));
+    ex->shutdown();
+    uv_run(&loop, UV_RUN_DEFAULT);
+    CHECK(calls == 1);
+    CHECK(closed_read == close_pending);
+    CHECK(uv_loop_close(&loop) == 0);
+}
+
 TEST_CASE("tcp connect refused", "[transport]") {
     auto ex = UvExecutor::create_internal();
     CHECK(ex != nullptr);

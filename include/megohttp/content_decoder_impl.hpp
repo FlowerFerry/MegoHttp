@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <iterator>
 #include <memory>
@@ -52,66 +53,76 @@ namespace megohttp {
         }
 
         VoidResult feed(const uint8_t* data, size_t size) override {
-            if (finished_) return VoidResult{};
-            stream_.next_in = const_cast<uint8_t*>(data);
-            stream_.avail_in = static_cast<uInt>(size);
+            if (is_finished()) return VoidResult{};
 
             uint8_t out_buf[32768];
             for (;;) {
+                // Z_STREAM_END validates one member. Wait for actual input
+                // before starting another, including after an empty resume().
+                if (state_ == State::BetweenMembers) {
+                    if (size == 0) break;
+                    if (inflateReset(&stream_) != Z_OK) {
+                        return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive,
+                                     string("could not reset gzip decoder")};
+                    }
+                    state_ = State::InMember;
+                }
+
+                // zlib accepts only uInt bytes at a time. Keep the entire
+                // unconsumed suffix available for the next member or a pause.
+                const auto offered = static_cast<uInt>(
+                    std::min<size_t>(size, (std::numeric_limits<uInt>::max)()));
+                stream_.next_in = const_cast<uint8_t*>(data);
+                stream_.avail_in = offered;
                 stream_.next_out = out_buf;
                 stream_.avail_out = sizeof(out_buf);
 
-                int rc = inflate(&stream_, Z_NO_FLUSH);
-                size_t produced = sizeof(out_buf) - stream_.avail_out;
+                const int rc = inflate(&stream_, Z_NO_FLUSH);
+                data = stream_.next_in;
+                size -= offered - stream_.avail_in;
+                const size_t produced = sizeof(out_buf) - stream_.avail_out;
                 if (produced > 0 && !on_output_(out_buf, produced)) {
                     return Error{ErrorCode::ContentDecodingResourceExceeded, ErrorPhase::Receive,
                                  string("sink rejected decompressed output")};
                 }
-                if (rc == Z_STREAM_END) { finished_ = true; return VoidResult{}; }
-                if (rc == Z_BUF_ERROR) break;
-                if (rc == Z_DATA_ERROR) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("corrupt gzip data")};
-                if (rc == Z_MEM_ERROR) return Error{ErrorCode::OutOfMemory, ErrorPhase::Receive, string("out of memory during inflate")};
-                if (rc != Z_OK) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("unexpected inflate return code")};
-                if (paused_) { retain_input(stream_.next_in, stream_.avail_in); break; }
-                if (stream_.avail_out == 0) continue;
-                break;
+                if (rc == Z_STREAM_END) {
+                    state_ = State::BetweenMembers;
+                } else if (rc == Z_BUF_ERROR && size == 0) {
+                    break;
+                } else if (rc == Z_MEM_ERROR) {
+                    return Error{ErrorCode::OutOfMemory, ErrorPhase::Receive,
+                                 string("out of memory during inflate")};
+                } else if (rc != Z_OK) {
+                    return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive,
+                                 string(rc == Z_DATA_ERROR ? "corrupt gzip data" : "unexpected inflate return code")};
+                }
+                if (paused_) {
+                    retain_input(data, size);
+                    break;
+                }
+                if (size == 0 && stream_.avail_out != 0) break;
             }
             return VoidResult{};
         }
 
         VoidResult flush() override {
-            uint8_t out_buf[32768];
-            for (;;) {
-                stream_.next_out = out_buf;
-                stream_.avail_out = sizeof(out_buf);
-                int rc = inflate(&stream_, Z_FINISH);
-                size_t produced = sizeof(out_buf) - stream_.avail_out;
-                if (produced > 0 && !on_output_(out_buf, produced)) {
-                    return Error{ErrorCode::ContentDecodingResourceExceeded, ErrorPhase::Receive, string("output rejected")};
-                }
-                if (rc == Z_STREAM_END) { finished_ = true; return VoidResult{}; }
-                if (rc == Z_DATA_ERROR || rc == Z_MEM_ERROR) {
-                    return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive,
-                                 string("truncated or corrupt gzip data")};
-                }
-                // Z_BUF_ERROR here means the stream ended without the gzip
-                // trailer: the deflate side saw no more input but never reached
-                // Z_STREAM_END. Reporting success would turn a truncated body
-                // into a silently short-but-valid one.
-                if (rc == Z_BUF_ERROR) {
-                    return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive,
-                                 string("truncated gzip data: stream ended early")};
-                }
-                if (rc != Z_OK) return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive, string("unexpected inflate code")};
+            // feed() drains all available output. EOF is valid only after
+            // zlib has checked the last member's CRC and uncompressed size.
+            if (state_ == State::InMember) {
+                return Error{ErrorCode::ContentDecodingFailed, ErrorPhase::Receive,
+                             string("truncated gzip data: stream ended early")};
             }
+            state_ = State::Finished;
+            return VoidResult{};
         }
 
-        bool is_finished() const noexcept override { return finished_; }
+        bool is_finished() const noexcept override { return state_ == State::Finished; }
 
     private:
+        enum class State { InMember, BetweenMembers, Finished };
         ContentDecoderChain::OutputCallback on_output_;
         z_stream stream_{};
-        bool finished_{false};
+        State state_{State::InMember};
     };
 #endif // MEGOHTTP_HAS_GZIP && MEGOHTTP_HAS_ZLIB
 

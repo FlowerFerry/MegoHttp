@@ -29,16 +29,19 @@
 #include <megohttp/transport.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
-#include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 namespace megohttp {
+
+    namespace detail { struct RequestState; }
 
     // ---------------------------------------------------------------------
     // PoolKey
@@ -144,8 +147,7 @@ namespace megohttp {
     // ConnectionPool
     //
     // Not thread safe: the caller (Client) drives it from the executor thread.
-    // The mutex protects only the counters that shutdown() may inspect from
-    // another thread; the container itself is single-threaded.
+    // Only the individual count snapshots may be read from another thread.
     // ---------------------------------------------------------------------
     class ConnectionPool : public std::enable_shared_from_this<ConnectionPool> {
     public:
@@ -198,6 +200,9 @@ namespace megohttp {
         void fail_waiters(ErrorCode code, const char* message);
 
     private:
+        friend struct detail::RequestState;
+        void put_impl(PooledConnection&& conn, bool finished_cleanly, bool stable_while_idle);
+
         struct Waiter {
             PoolKey key;
             AcquireCallback callback;
@@ -218,15 +223,19 @@ namespace megohttp {
         std::shared_ptr<Executor> executor_;
         PoolOptions options_;
 
-        std::unordered_map<PoolKey, std::deque<PooledConnection>, PoolKeyHash> idle_;
+        using IdleMap = std::unordered_map<PoolKey, std::deque<PooledConnection>, PoolKeyHash>;
+        PooledConnection take_idle(IdleMap::iterator it);
+        IdleMap idle_;
+        // Engaged only when all idle streams are known to stay open until
+        // their next I/O. Removing the oldest may leave an earlier, safe bound.
+        std::optional<TimePoint> oldest_stable_idle_;
         std::unordered_map<PoolKey, size_t, PoolKeyHash> busy_per_key_;
-        size_t busy_total_{0};
         std::deque<Waiter> waiters_;
 
-        // Guards the counters above against shutdown() running on another
-        // thread. The containers are still only touched on the executor thread;
-        // this keeps a cross-thread read from tearing a 64-bit counter.
-        mutable std::mutex stats_mutex_;
+        // The executor is the sole writer. Readers never walk the containers.
+        std::atomic<size_t> busy_total_{0};
+        std::atomic<size_t> idle_total_{0};
+        std::atomic<size_t> waiting_total_{0};
     };
 
 } // namespace megohttp

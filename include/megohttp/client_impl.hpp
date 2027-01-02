@@ -17,7 +17,9 @@
 #endif
 
 #include <megohttp/content_encoder.hpp>
+#include <megohttp/file_source.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -65,8 +67,22 @@ namespace megohttp {
                 : head_(std::move(head)), cap_(cap) {}
 
             // Returns false when the cap is exceeded.
-            bool append(const uint8_t* data, size_t size) {
+            bool append(const uint8_t* data, size_t size, bool synchronous) {
                 if (cap_ != 0 && body_.size() + size > cap_) return false;
+                // A sync caller can keep this buffer. Only trim a growth step
+                // already required by received bytes, never allocate up front
+                // from Content-Length. Encoded lengths do not bound decoded data.
+                if (synchronous && !body_.empty() && size > body_.capacity() - body_.size() &&
+                    head_.content_length && !head_.content_encoding && !head_.is_chunked) {
+                    const auto length = *head_.content_length;
+                    // At most 50% beyond the bytes already buffered, or just
+                    // the incoming bytes if this is the last chunk.
+                    if (length >= body_.size() + size && length <= body_.max_size() &&
+                        (cap_ == 0 || length <= cap_) &&
+                        length - body_.size() <= (std::max)(size, body_.size() / 2)) {
+                        body_.reserve(static_cast<size_t>(length));
+                    }
+                }
                 body_.insert(body_.end(), data, data + size);
                 return true;
             }
@@ -263,6 +279,7 @@ namespace megohttp {
             Client::ResponseCallback on_complete;
 
             std::atomic<bool> finished{false};
+            bool synchronous{false};
             std::shared_ptr<Timer> total_timer;
             std::shared_ptr<Timer> dns_timer;
             CancelHandle dns_cancel;
@@ -356,6 +373,7 @@ namespace megohttp {
             // A reservation exists before DNS and is independent of the stream.
             bool pool_reserved{false};
             bool pooled_clean{false};
+            bool pool_io_pending{false};
 
             void release_attempt(bool reuse) {
                 // Invalidate callbacks already queued by a previous attempt,
@@ -371,7 +389,14 @@ namespace megohttp {
                     PooledConnection pc;
                     pc.key = pool_key;
                     pc.stream = std::move(stream);
-                    pool->put(std::move(pc), reuse && pooled_clean);
+                    // Both TCP backends only update is_open() on I/O or local
+                    // close. The Client owns this stream exclusively. Exclude
+                    // layered transports, overlapping sends and prior attempts
+                    // whose callbacks could still be outstanding.
+                    const bool stable = attempt_generation == 1 && !pool_io_pending &&
+                        !expect_continue_sent && pool_key.scheme == "http" &&
+                        pool_key.proxy_type.empty();
+                    pool->put_impl(std::move(pc), reuse && pooled_clean, stable);
                 } else {
                     if (pool) pool->cancel_wait(this);
                     if (stream) stream->async_close(nullptr);
@@ -380,6 +405,7 @@ namespace megohttp {
                 tls_stream.reset();
                 proxy_tls_stream.reset();
                 pooled_clean = false;
+                pool_io_pending = false;
             }
 
             // Proxy routing (S5.4). `proxy` is the decision resolved once in
@@ -642,13 +668,88 @@ namespace megohttp {
             // self-hold so the Exchange can be destroyed.
             void clear_pause_hold() { pause_hold_.reset(); }
 
+            void install_terminal_cleanup() {
+                state_->on_terminal_cleanup = [weak = weak_from_this()] {
+                    if (auto self = weak.lock()) self->clear_pause_hold();
+                };
+            }
+
             void set_parser(std::unique_ptr<ResponseParser> p) {
                 parser_ = std::move(p);
             }
 
-            // send_timeout is an IDLE timeout: every successful write
-            // (head, body chunk, trailer) starts a fresh interval. A stalled
-            // write fails after one full interval.
+            // One outstanding alarm per direction. Progress moves the idle
+            // deadline without allocating a timer or queuing a cancellation.
+            // Both directions can be active after 100 Continue.
+            struct IdleTimer {
+                std::shared_ptr<Timer> handle;
+                TimePoint last_progress{};
+                uint64_t generation{0};
+
+                void cancel() {
+                    ++generation; // a cancelled handler may already be queued
+                    if (handle) {
+                        handle->cancel();
+                        handle.reset();
+                    }
+                }
+            };
+
+            bool receive_paused() const noexcept {
+                return sink_paused_ || multipart_paused_ || sse_paused_;
+            }
+
+            void schedule_idle_timer(ErrorPhase phase, Duration delay) {
+                auto& timer = phase == ErrorPhase::Send ? send_timer_ : recv_timer_;
+                const auto generation = ++timer.generation;
+                const auto attempt = state_->attempt_generation;
+                timer.handle = state_->executor->schedule_after(delay,
+                    [self = shared_from_this(), phase, generation, attempt] {
+                        if (self->complete_ || self->state_->finished.load() ||
+                            attempt != self->state_->attempt_generation) return;
+                        self->check_idle_timer(phase, generation);
+                    });
+            }
+
+            void check_idle_timer(ErrorPhase phase, uint64_t generation) {
+                const bool sending = phase == ErrorPhase::Send;
+                auto& timer = sending ? send_timer_ : recv_timer_;
+                if (generation != timer.generation) return;
+                timer.handle.reset();
+                if (!sending && receive_paused()) return;
+
+                const auto limit = sending ? state_->options.send_timeout
+                                           : state_->options.recv_timeout;
+                const auto elapsed = state_->executor->now() - timer.last_progress;
+                if (elapsed < limit) {
+                    // Progress or an early wake. Schedule only the remainder,
+                    // accounting for any delay dispatching the original alarm.
+                    auto remaining = limit - elapsed;
+#if MGHTTP_BACKEND_LIBUV
+                    // uv_timer_start truncates to milliseconds. Avoid repeatedly
+                    // dispatching a zero-delay timer for a fractional remainder.
+                    if (remaining < std::chrono::milliseconds(1))
+                        remaining = std::chrono::milliseconds(1);
+#endif
+                    try {
+                        schedule_idle_timer(phase, remaining);
+                        if (timer.handle) return;
+                    } catch (...) {
+                        // An executor exception must not escape the timer callback.
+                    }
+                    fail(Error{ErrorCode::Unknown, phase,
+                               string("could not reschedule idle timer")});
+                    return;
+                }
+                if (sending) {
+                    fail(Error{ErrorCode::TimeoutSend, phase,
+                               string("request send idle timeout")});
+                } else {
+                    fail(Error{ErrorCode::TimeoutRecv, phase,
+                               string("response receive idle timeout")});
+                }
+            }
+
             void arm_send_timer() {
                 send_stage_active_ = true;
                 rearm_send_timer();
@@ -658,21 +759,13 @@ namespace megohttp {
                 if (!send_stage_active_ || complete_ || state_->finished.load()) return;
                 const auto d = state_->options.send_timeout;
                 if (d == Duration::zero()) return;
-                if (send_timer_) send_timer_->cancel();
-                const uint64_t generation = ++send_timer_generation_;
-                auto self = shared_from_this();
-                send_timer_ = state_->executor->schedule_after(d, [self, generation] {
-                    if (self->complete_ || self->state_->finished.load()) return;
-                    if (generation != self->send_timer_generation_) return;
-                    self->fail(Error{ErrorCode::TimeoutSend, ErrorPhase::Send,
-                                     string("request send idle timeout")});
-                });
+                send_timer_.last_progress = state_->executor->now();
+                if (!send_timer_.handle) schedule_idle_timer(ErrorPhase::Send, d);
             }
 
             void disarm_send_timer() {
                 send_stage_active_ = false;
-                ++send_timer_generation_;
-                if (send_timer_) { send_timer_->cancel(); send_timer_.reset(); }
+                send_timer_.cancel();
             }
 
             // recv_timeout is an IDLE timeout: every non-empty read starts a
@@ -694,38 +787,23 @@ namespace megohttp {
 
             void rearm_recv_timer() {
                 if (!recv_stage_active_ || complete_ || state_->finished.load()) return;
-                if (sink_paused_ || multipart_paused_ || sse_paused_) {
+                if (receive_paused()) {
                     pause_recv_timer();
                     return;
                 }
                 const auto d = state_->options.recv_timeout;
                 if (d == Duration::zero()) return;
-                if (recv_timer_) recv_timer_->cancel();
-                const uint64_t generation = ++recv_timer_generation_;
-                auto self = shared_from_this();
-                recv_timer_ = state_->executor->schedule_after(d, [self, generation] {
-                    if (self->complete_ || self->state_->finished.load()) return;
-                    if (generation != self->recv_timer_generation_) return;
-                    if (self->sink_paused_ || self->multipart_paused_ ||
-                        self->sse_paused_) return;
-                    self->fail(Error{ErrorCode::TimeoutRecv, ErrorPhase::Receive,
-                                     string("response receive idle timeout")});
-                });
+                recv_timer_.last_progress = state_->executor->now();
+                if (!recv_timer_.handle) schedule_idle_timer(ErrorPhase::Receive, d);
             }
 
             void pause_recv_timer() {
-                // Invalidate any callback that may already be queued, even
-                // when the handle has already been dropped.
-                ++recv_timer_generation_;
-                if (!recv_timer_) return;
-                recv_timer_->cancel();
-                recv_timer_.reset();
+                recv_timer_.cancel();
             }
 
             void disarm_recv_timer() {
                 recv_stage_active_ = false;
-                ++recv_timer_generation_;
-                if (recv_timer_) { recv_timer_->cancel(); recv_timer_.reset(); }
+                recv_timer_.cancel();
             }
 
             // Start by sending the encoded head.
@@ -840,6 +918,49 @@ namespace megohttp {
                     });
             }
 
+            // An empty file queue has a producer. Register a one-shot wake
+            // without keeping the loop or exchange alive on the file thread.
+            bool wait_for_file(const Request::BodySource& src) {
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+                const auto* file = src.target<FileSource::Pull>();
+                if (!file) return false;
+                const auto gen = state_->attempt_generation;
+                std::weak_ptr<Executor> loop = state_->executor;
+                auto resume = [weak = weak_from_this(), gen] {
+                    auto self = weak.lock();
+                    if (!self || self->state_->finished.load() || self->complete_ ||
+                        gen != self->state_->attempt_generation) return;
+                    self->install_terminal_cleanup();
+                    self->send_body_streaming();
+                };
+                auto wake = [loop, resume]() noexcept {
+                    if (auto ex = loop.lock()) {
+                        try {
+                            ex->post(resume);
+                        } catch (...) {
+                            // A throwing custom executor must not unwind a
+                            // detached reader or noexcept close().
+                            try { ex->schedule_after(Duration::zero(), resume); }
+                            catch (...) {}
+                        }
+                    }
+                };
+                auto ticket = std::make_shared<FileSource::Impl::Wake>(std::move(wake));
+                if (!file->source->impl_->wait_ready(ticket)) return false;
+                // No write or timer need be outstanding (send_timeout may be
+                // zero). Hold only until resume or terminal cleanup, independent
+                // of pause_hold_ for a concurrent response after 100 Continue.
+                state_->on_terminal_cleanup = [self = shared_from_this(), ticket] {
+                    self->disarm_send_timer();
+                    self->clear_pause_hold();
+                };
+                return true;
+#else
+                (void)src;
+                return false;
+#endif
+            }
+
             // Streaming body: pull chunks from BodySource and write them.
             // Backpressure: empty chunk from Source means "not ready, retry later".
             //
@@ -849,6 +970,7 @@ namespace megohttp {
             // without the wrapper would make the server read them as a new
             // response, which is worse than failing.
             void send_body_streaming() {
+                if (complete_ || state_->finished.load()) return;
                 auto& src = *state_->request.body_source();
                 Result<std::pair<string_view, bool>> r = Error{
                     ErrorCode::Unknown, ErrorPhase::None, string("body source threw")};
@@ -865,6 +987,7 @@ namespace megohttp {
                 auto& data = body.first;
                 const bool eof = body.second;
                 if (data.empty() && !eof) {
+                    if (wait_for_file(src)) return;
                     // Backpressure: Source not ready. Retry shortly.
                     //
                     // The timer is stored on the Exchange so a cancel, timeout
@@ -1476,7 +1599,7 @@ namespace megohttp {
                 // the sink is invoked per chunk, so delivery is immediate.
                 if (size > 0 && body_sink_) state_->body_delivered = true;
                 if (buffer_sink_) {
-                    if (!buffer_sink_->append(data, size)) {
+                    if (!buffer_sink_->append(data, size, state_->synchronous)) {
                         return Error{ErrorCode::HttpBodyTooLarge, ErrorPhase::Receive,
                                      string("response body exceeded max_response_body")};
                     }
@@ -1667,6 +1790,7 @@ namespace megohttp {
                 if (state_->pool_reserved) {
                     const bool framed_fully = parser_->leftover_offset() == 0;
                     state_->pooled_clean = framed_fully && !head_connection_close_;
+                    state_->pool_io_pending = reading_ || send_stage_active_;
                 }
 
                 // A retryable STATUS is a completed response, so it arrives here
@@ -1869,14 +1993,8 @@ namespace megohttp {
 
             std::shared_ptr<RequestState> state_;
             std::unique_ptr<ResponseParser> parser_;
-            std::shared_ptr<Timer> send_timer_;
-            std::shared_ptr<Timer> recv_timer_;
-            // Idle-timeout generations invalidate callbacks that were already
-            // queued before a rearm/pause/disarm.
-            uint64_t send_timer_generation_{0};
-            uint64_t recv_timer_generation_{0};
-            bool send_stage_active_{false};
-            bool recv_stage_active_{false};
+            IdleTimer send_timer_;
+            IdleTimer recv_timer_;
             // Backpressure retry for a BodySource that is not ready yet. Owned
             // here so the terminal path can cancel it; an uncancelled timer
             // would call the user's BodySource after the request finished.
@@ -1895,6 +2013,9 @@ namespace megohttp {
             // means a `false` from the sink cannot be honoured (nothing could
             // ever resume it), so delivery continues as before.
             std::shared_ptr<Request::BodySinkFlow> sink_flow_;
+            bool send_stage_active_{false};
+            bool recv_stage_active_{false};
+            bool complete_{false};
             bool sink_paused_{false};
             // True while an async_read_some is outstanding. The transport
             // contract allows exactly one; read_more() is reachable from both the
@@ -1907,7 +2028,6 @@ namespace megohttp {
             // Head kept for the streaming path, where there is no BufferSink to
             // carry it to the caller.
             std::optional<ResponseHead> head_;
-            bool complete_{false};
             // Set while an SSE flow pause has no outstanding transport read.
             // Broken on resume, failure, or completion.
             std::shared_ptr<Exchange> pause_hold_;
@@ -2225,13 +2345,15 @@ namespace megohttp {
                     Client::ResponseCallback on_complete,
                     const CancelHandle& handle,
                     std::shared_ptr<CancelState> cancel_state,
-                    const ClientOptions* opt_override = nullptr) {
+                    const ClientOptions* opt_override = nullptr,
+                    bool synchronous = false) {
             auto st = std::make_shared<detail::RequestState>();
             st->self_hold = st;
             st->executor = executor;
             st->resolver = resolver;
             st->cookie_jar = options.cookie_jar;
             st->options = opt_override ? *opt_override : options;
+            st->synchronous = synchronous;
             st->pool = pool;
 
             // A streaming BodySink must have a BodySinkFlow. The sink's false
@@ -2978,6 +3100,7 @@ namespace megohttp {
                 s->phase = s->proxy.is_set() ? detail::RequestPhase::ProxyConnect
                                              : detail::RequestPhase::Connect;
                 ConnectOptions copts;
+                copts.preference = s->options.family_preference;
                 // The race arms its OWN deadline, so hand it what is LEFT of the
                 // connection stage rather than the configured timeout again. A
                 // fresh budget here would let DNS + TCP together exceed
@@ -3564,10 +3687,7 @@ namespace megohttp {
             // stores a reference to it), and the Exchange must keep itself alive
             // while the exchange is in flight. It does so via shared_from_this().
             auto exchange = std::make_shared<detail::Exchange>(st);
-            std::weak_ptr<detail::Exchange> weak_exchange = exchange;
-            st->on_terminal_cleanup = [weak_exchange]() {
-                if (auto ex = weak_exchange.lock()) ex->clear_pause_hold();
-            };
+            exchange->install_terminal_cleanup();
             auto parser = std::make_unique<ResponseParser>(
                 *exchange, st->options.parser_limits);
             // The parser must know the request method: a response to HEAD never
@@ -3638,6 +3758,11 @@ namespace megohttp {
     }
 
     inline CancelHandle Client::request(const Request& req, ResponseCallback on_complete) {
+        return start_request(req, std::move(on_complete), false);
+    }
+
+    inline CancelHandle Client::start_request(const Request& req, ResponseCallback on_complete,
+                                             bool synchronous) {
         auto state = std::make_shared<CancelState>(impl_->executor);
         CancelHandle handle(state);
         // SYNCHRONOUS REJECTION -- this callback runs on the CALLING thread, not
@@ -3658,7 +3783,7 @@ namespace megohttp {
             }
             return handle;
         }
-        impl_->submit(req, std::move(on_complete), handle, state);
+        impl_->submit(req, std::move(on_complete), handle, state, nullptr, synchronous);
         return handle;
     }
 
@@ -3832,6 +3957,7 @@ namespace megohttp {
                     return;
                 }
                 ConnectOptions copts;
+                copts.preference = impl->options.family_preference;
                 copts.connect_timeout = impl->options.connect_timeout;
                 connect_race(exe, std::move(resolved.value()), copts,
                              [impl, secure, u, done, host, port, use_proxy, proxy,

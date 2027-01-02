@@ -691,6 +691,125 @@ TEST_CASE("ws session receives a text message", "[websocket][session]") {
     CHECK(received == msg);
 }
 
+#if defined(MGHTTP_INTERNAL_TESTING) && MGHTTP_INTERNAL_TESTING
+TEST_CASE("ws session checks each uncompressed text code point once",
+          "[websocket][session][utf8-delivery]") {
+    // Four code points including NUL and sequences split across frames.
+    const std::string text("A\0\xe4\xb8\xad\xf0\x9f\x98\x80", 9);
+    auto wire = server_frame(WsOpcode::Text, text);
+    SECTION("single frame") {}
+    SECTION("continuations with an interleaved control frame") {
+        wire = server_frame(WsOpcode::Text, text.substr(0, 3), false);
+        for (const auto& f : {server_frame(WsOpcode::Pong, "ok"),
+                              server_frame(WsOpcode::Continuation, text.substr(3, 4), false),
+                              server_frame(WsOpcode::Continuation, text.substr(7))}) {
+            wire.insert(wire.end(), f.begin(), f.end());
+        }
+    }
+    sock_init();
+    WsEchoServer srv;
+    srv.set_greeting(wire);
+    REQUIRE(srv.start());
+    std::atomic<int> messages{0};
+    std::string received;
+    size_t checks = 0;
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+    WebSocketOptions opts;
+    opts.max_decoded_message_size = text.size();
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_message([&](WsMessageType type, const byte_buffer& data) {
+        if (type == WsMessageType::Text) received.assign(data.begin(), data.end());
+        checks = ws_detail::utf8_sequence_checks;
+        ++messages;
+    });
+    fx.on_loop([&] {
+        ws_detail::utf8_sequence_checks = 0;
+        fx.session->start(string("localhost"), string("/"), Headers{}, nullptr);
+    });
+    REQUIRE(wait_until([&] { return messages.load() != 0; }));
+    CHECK(messages.load() == 1);
+    CHECK(received == text);
+    CHECK(checks == 4);
+}
+#endif
+
+TEST_CASE("ws session still validates text supplied outside its decoder",
+          "[websocket][session][utf8-delivery]") {
+    WebSocketSession session(nullptr, WebSocketOptions{}, nullptr);
+    WsFrame frame;
+    frame.opcode = WsOpcode::Text;
+    frame.payload = {0xed, 0xa0, 0x80};  // surrogate
+    int messages = 0, errors = 0;
+    session.on_message([&](WsMessageType, const byte_buffer&) { ++messages; });
+    session.on_error([&](const Error&) { ++errors; });
+    VoidResult result;
+    SECTION("direct message") {
+        result = session.on_message(WsMessageType::Text, frame.payload, false);
+    }
+    SECTION("direct frame") { result = session.on_frame(frame); }
+    SECTION("independently constructed bridge") {
+        WsDecoderBridge bridge(session);
+        result = bridge.on_message(WsMessageType::Text, frame.payload, false);
+    }
+    REQUIRE_FALSE(result);
+    CHECK(result.error().code() == ErrorCode::WsUtf8Invalid);
+    CHECK(result.error().phase() == ErrorPhase::TargetProtocol);
+    CHECK(messages == 0);
+    CHECK(errors == 1);
+}
+
+TEST_CASE("ws session rejects invalid or oversized text before delivery",
+          "[websocket][session][utf8-delivery]") {
+    sock_init();
+    WsEchoServer srv;
+    WebSocketOptions opts;
+    ErrorCode expected = ErrorCode::WsUtf8Invalid;
+    bool incremental = false;
+    SECTION("whole text validation precedes the decoded size limit") {
+        opts.max_decoded_message_size = 1;
+        srv.set_greeting(server_frame(WsOpcode::Text, "a\xc0\x80"));
+    }
+    SECTION("valid text still obeys the decoded size limit") {
+        opts.max_decoded_message_size = 1;
+        expected = ErrorCode::WsMessageTooLarge;
+        srv.set_greeting(server_frame(WsOpcode::Text, "ab"));
+    }
+    SECTION("incremental receive rejects an incomplete final sequence") {
+        incremental = true;
+        srv.set_greeting(server_frame(WsOpcode::Text, "\xe4\xb8"));
+    }
+#if MEGOHTTP_HAS_WEBSOCKET_DEFLATE
+    SECTION("compressed text is validated after inflation") {
+        opts.enable_deflate = true;
+        srv.accept_deflate("permessage-deflate");
+        DeflateCompressor comp(DeflateNegotiated{});
+        const auto compressed = comp.compress(byte_buffer{0xff});
+        srv.set_greeting(server_frame(WsOpcode::Text,
+            std::string(compressed.begin(), compressed.end()), true, true));
+    }
+#endif
+    REQUIRE(srv.start());
+    std::atomic<int> delivered{0}, errors{0};
+    Error seen;
+    SessionFixture fx;
+    REQUIRE(fx.connect(srv.port()));
+    fx.session = std::make_shared<WebSocketSession>(fx.stream, opts, fx.exec);
+    fx.session->on_error([&](const Error& e) { seen = e; ++errors; });
+    fx.session->on_message([&](WsMessageType, const byte_buffer&) { ++delivered; });
+    if (incremental) {
+        fx.session->set_incremental_message_callbacks(nullptr, nullptr, [&] { ++delivered; });
+    }
+    fx.on_loop([&] {
+        fx.session->start(string("localhost"), string("/"), Headers{}, nullptr);
+    });
+    REQUIRE(wait_until([&] { return errors.load() != 0; }));
+    CHECK(errors.load() == 1);
+    CHECK(seen.code() == expected);
+    CHECK(seen.phase() == ErrorPhase::TargetProtocol);
+    CHECK(delivered.load() == 0);
+}
+
 TEST_CASE("ws session answers a ping with a pong", "[websocket][session]") {
     sock_init();
     WsEchoServer srv;

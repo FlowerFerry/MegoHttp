@@ -644,38 +644,30 @@ namespace megohttp {
         // caller. A line split across feeds is reassembled in line_scratch_.
         LineResult read_line(const char* p, size_t avail, size_t max_len) {
             LineResult r;
-            size_t i = 0;
-            for (;;) {
-                // A complete line may already sit in the scratch from a prior feed.
-                for (size_t k = 0; k + 1 < line_scratch_.size(); ++k) {
+            while (r.consumed < avail) {
+                line_scratch_.push_back(p[r.consumed++]);
+                // Only the newest pair can complete a line, even across feeds.
+                // Keep a trailing CR or LF pending until its successor arrives.
+                const size_t n = line_scratch_.size();
+                if (n >= 2) {
+                    const size_t k = n - 2;
                     if (line_scratch_[k] == '\r' && line_scratch_[k + 1] == '\n') {
                         r.status = LineStatus::Ok;
-                        r.line.assign(line_scratch_.begin(),
-                                      line_scratch_.begin() + static_cast<long>(k));
-                        line_scratch_.erase(line_scratch_.begin(),
-                                            line_scratch_.begin() + static_cast<long>(k + 2));
-                        r.consumed = i;
+                        r.line.assign(line_scratch_.begin(), line_scratch_.end() - 2);
+                        line_scratch_.clear();
                         return r;
                     }
                     if (line_scratch_[k] == '\n') {
                         r.status = LineStatus::BadTerminator;
-                        r.consumed = i;
                         return r;
                     }
                 }
-                if (line_scratch_.size() > max_len) {
+                if (n > max_len) {
                     r.status = LineStatus::TooLong;
-                    r.consumed = i;
                     return r;
                 }
-                if (i >= avail) {
-                    r.status = LineStatus::NeedMore;
-                    r.consumed = i;
-                    return r;
-                }
-                line_scratch_.push_back(p[i]);
-                ++i;
             }
+            return r;
         }
 
         VoidResult fail(ErrorCode code, const char* msg) {

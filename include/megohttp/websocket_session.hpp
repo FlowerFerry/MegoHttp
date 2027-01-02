@@ -257,6 +257,8 @@ namespace megohttp {
         void finish_handshake_failure(const Error& cause);
 
         VoidResult handle_control_frame(const WsFrame& frame);
+        VoidResult handle_message(WsMessageType type, const byte_buffer& payload,
+                                  bool compressed, const WsFrameDecoder::Callbacks* source);
 
         void send_frame(WsOpcode opcode, const std::vector<uint8_t>& payload,
                         bool fin = true, bool rsv1 = false,

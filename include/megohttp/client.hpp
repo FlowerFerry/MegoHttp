@@ -262,7 +262,7 @@ namespace megohttp {
 
         // Synchronous request (S2.7-03). Blocks the calling thread until the
         // response arrives or an error occurs. Internally reuses the async core
-        // via request_future().get() — no second state machine.
+        // with a private future that transfers the result to the caller.
         //
         // When the Client owns an internal loop and this method is called from
         // the loop thread, it returns an InvalidArgument error instead of
@@ -316,6 +316,14 @@ namespace megohttp {
         const ClientOptions& options() const noexcept;
 
     private:
+        struct PendingResponse {
+            std::future<Result<Response>> result;
+            CancelHandle cancel;
+        };
+        PendingResponse submit_future(const Request& req, bool synchronous);
+        CancelHandle start_request(const Request& req, ResponseCallback on_complete,
+                                   bool synchronous);
+
         class Impl;
         // shared_ptr, not unique_ptr: shutdown() posts retirement jobs to the
         // executor, and those jobs must keep the implementation alive after the

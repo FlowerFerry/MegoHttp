@@ -15,8 +15,7 @@
 #include <utility>
 
 #if MEGOHTTP_HAS_MEMESTRING
-// std::hash<memepp::string> lives in its own header and is NOT pulled in by
-// string.hpp. Without it, unordered_map<string, ...> fails to instantiate.
+// The domain index needs the std::hash<memepp::string> specialization.
 #  include <memepp/hash/std/hash.hpp>
 #endif
 
@@ -778,37 +777,54 @@ struct CookieJar::Impl {
 
     struct Entry {
         SetCookie cookie;
-        string domain;              // normalized, lowercase, no leading dot
         bool host_only{true};
         int64_t created_seq{0};
     };
 
-    // Grouped by normalized domain so the per-domain cap is a size() check and
-    // the retrieval path does not scan unrelated domains.
-    std::unordered_map<string, std::vector<Entry>> by_domain;
-    int64_t next_seq{0};
+    // Own the domain once, in the bucket key. Entries selected for a
+    // request need only the cookie and its ordering/filtering metadata.
+    using Domains = std::unordered_map<string, std::vector<Entry>>;
+    Domains by_domain;
 
-    Impl() { cookie_detail::ensure_psl_loaded(); }
-    explicit Impl(Limits l) : limits(l) { cookie_detail::ensure_psl_loaded(); }
+    // Parsed domains are lowercase. Direct set() calls may use other
+    // spellings that are distinct storage keys but match the same host.
+    // Keep the original nonnegative int64_t sequence range and use its
+    // spare bit for a conservative fallback until clear().
+    uint64_t next_seq : 63;
+    uint64_t needs_scan : 1;
 
-    static size_t total_locked(const std::unordered_map<string, std::vector<Entry>>& m) {
+    Impl() : Impl(Limits{}) {}
+    explicit Impl(Limits l) : limits(l), next_seq(0), needs_scan(0) {
+        cookie_detail::ensure_psl_loaded();
+    }
+
+    static bool canonical(string_view name) noexcept {
+        if (name.empty() || name.front() == '.') return false;
+        for (size_t i = 0; i < detail::to_size(name); ++i) {
+            const unsigned char c = name.data()[i];
+            if ((c >= 'A' && c <= 'Z') || c == 0 || c >= 0x80) return false;
+        }
+        return true;
+    }
+
+    static size_t total_locked(const Domains& m) {
         size_t n = 0;
         for (const auto& kv : m) n += kv.second.size();
         return n;
     }
 
-    static bool same_cookie(const Entry& e, const SetCookie& c,
-                            string_view domain, bool host_only) {
-        return e.cookie.name == c.name && e.domain == domain &&
+    // Callers have already selected the exact domain bucket.
+    static bool same_cookie(const Entry& e, const SetCookie& c, bool host_only) {
+        return e.cookie.name == c.name &&
                e.host_only == host_only &&
                e.cookie.path.value_or(string()) == c.path.value_or(string());
     }
 
-    void erase_matching_locked(const std::unordered_map<string, std::vector<Entry>>::iterator& it,
-                               const SetCookie& c, string_view domain, bool host_only) {
+    void erase_matching_locked(const Domains::iterator& it,
+                               const SetCookie& c, bool host_only) {
         auto& v = it->second;
         for (auto j = v.begin(); j != v.end(); ++j) {
-            if (same_cookie(*j, c, domain, host_only)) {
+            if (same_cookie(*j, c, host_only)) {
                 v.erase(j);
                 return;
             }
@@ -919,19 +935,22 @@ inline VoidResult CookieJar::set(const Url& url, const SetCookie& cookie) {
 
     auto it = impl_->by_domain.find(domain);
     if (it == impl_->by_domain.end()) {
-        it = impl_->by_domain.emplace(domain, std::vector<Impl::Entry>{}).first;
+        if (!cookie.is_deletion && !Impl::canonical(to_view(domain))) {
+            impl_->needs_scan = true;
+        }
+        it = impl_->by_domain.try_emplace(std::move(domain)).first;
     }
     auto& bucket = it->second;
 
     // A deletion removes the matching cookie and stores nothing.
     if (cookie.is_deletion) {
-        impl_->erase_matching_locked(it, stored, to_view(domain), host_only);
+        impl_->erase_matching_locked(it, stored, host_only);
         return VoidResult{};
     }
 
     // Replace an existing cookie with the same (name, domain, path, host_only).
     for (auto& e : bucket) {
-        if (Impl::same_cookie(e, stored, to_view(domain), host_only)) {
+        if (Impl::same_cookie(e, stored, host_only)) {
             e.cookie = stored;
             e.cookie.is_deletion = false;
             return VoidResult{};
@@ -959,7 +978,6 @@ inline VoidResult CookieJar::set(const Url& url, const SetCookie& cookie) {
 
     Impl::Entry e;
     e.cookie = std::move(stored);
-    e.domain = domain;
     e.host_only = host_only;
     e.created_seq = impl_->next_seq++;
     bucket.push_back(std::move(e));
@@ -976,14 +994,16 @@ inline std::vector<SetCookie> CookieJar::get(const Url& url) const {
     std::vector<Impl::Entry> entries;
     {
         std::lock_guard<std::mutex> g(impl_->mu);
-        for (const auto& kv : impl_->by_domain) {
+        const auto collect = [&](const auto& kv) {
+            const auto& domain = kv.first;
             for (const auto& e : kv.second) {
                 // Host-only cookies go to exactly that host; Domain cookies go
                 // to the domain and its subdomains.
                 if (e.host_only) {
-                    if (!detail::ascii_iequals(host, to_view(e.domain))) continue;
+                    if (host.size() != domain.size() ||
+                        !detail::ascii_iequals(host, to_view(domain))) continue;
                 } else {
-                    if (!domain_matches(host, to_view(e.domain))) continue;
+                    if (!domain_matches(host, to_view(domain))) continue;
                 }
 
                 if (!path_matches(path, to_view(e.cookie.path.value_or(string("/"))))) {
@@ -996,6 +1016,29 @@ inline std::vector<SetCookie> CookieJar::get(const Url& url) const {
                 if (e.cookie.secure && !secure) continue;
 
                 entries.push_back(e);
+            }
+        };
+
+        // Scanning a small jar is cheaper than hashing multiple suffixes.
+        // Bound the cost of hashing overlapping suffixes for arbitrary Urls.
+        if (impl_->by_domain.size() <= 48 || host.size() > 253 ||
+            impl_->needs_scan || !Impl::canonical(host)) {
+            for (const auto& kv : impl_->by_domain) collect(kv);
+        } else {
+            // Only the host itself and a suffix starting after a label
+            // separator can match. Keep all filtering in collect(), including
+            // host-only rules for parent buckets. PSL checks belong to set().
+            const auto lookup = [&](const string& key) {
+                const auto it = impl_->by_domain.find(key);
+                if (it != impl_->by_domain.end()) collect(*it);
+            };
+            lookup(url.host);
+            for (size_t i = 0; i + 1 < detail::to_size(host); ++i) {
+                if (host.data()[i] == '.') {
+                    // C++17 requires the map's key type for find(). Only
+                    // one bounded suffix is materialized at a time.
+                    lookup(to_string(host.substr(i + 1)));
+                }
             }
         }
     }
@@ -1041,6 +1084,7 @@ inline size_t CookieJar::clear_expired() {
 inline void CookieJar::clear() {
     std::lock_guard<std::mutex> g(impl_->mu);
     impl_->by_domain.clear();
+    impl_->needs_scan = false;
 }
 
 inline size_t CookieJar::size() const {
@@ -1061,7 +1105,7 @@ inline std::vector<string> CookieJar::export_all() const {
             // export would lose the host, and a re-import would have nowhere to
             // put the cookie.
             detail::sb_append(b, "; Domain=");
-            detail::sb_append(b, to_view(e.domain));
+            detail::sb_append(b, to_view(kv.first));
             // A host-only cookie and a Domain cookie with the same value are
             // NOT interchangeable: the first must never reach a subdomain. The
             // marker is what survives the round trip, since the attribute

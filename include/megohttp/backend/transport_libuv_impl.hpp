@@ -190,6 +190,10 @@ namespace detail {
         auto* node = static_cast<Node*>(s->data);
         if (node == nullptr) return;
 
+        // Zero means EAGAIN, not UV_EOF. Keep both the read subscription and
+        // the pending callback until data, EOF, an error or close arrives.
+        if (nread == 0) return;
+
         uv_read_stop(s);
         auto owner = node->owner.lock();
         if (!owner) {

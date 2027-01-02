@@ -13,6 +13,7 @@
 #include <brotli/encode.h>
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -250,6 +251,110 @@ TEST_CASE("gzip decoding is incremental across arbitrary feed sizes",
     SUCCEED("gzip not compiled in");
 #endif
 }
+
+#if MEGOHTTP_HAS_GZIP
+TEST_CASE("gzip members survive every input split and finish only at EOF",
+          "[content][decode][gzip][members]") {
+    auto wire = gzip_compress("first");
+    const auto empty = gzip_compress("");
+    const auto last = gzip_compress("last");
+    REQUIRE_FALSE(wire.empty());
+    REQUIRE_FALSE(empty.empty());
+    REQUIRE_FALSE(last.empty());
+    wire.insert(wire.end(), empty.begin(), empty.end());
+    wire.insert(wire.end(), last.begin(), last.end());
+
+    for (size_t split = 0; split <= wire.size(); ++split) {
+        CAPTURE(split);
+        std::string out;
+        auto decoder = make_gzip_decoder([&](const uint8_t* p, size_t n) {
+            out.append(reinterpret_cast<const char*>(p), n);
+            return true;
+        });
+        REQUIRE(decoder);
+        REQUIRE(decoder->feed(wire.data(), split));
+        REQUIRE(decoder->feed(nullptr, 0));
+        REQUIRE(decoder->feed(wire.data() + split, wire.size() - split));
+        REQUIRE(out == "firstlast");
+        REQUIRE_FALSE(decoder->is_finished());
+        REQUIRE(decoder->flush());
+        REQUIRE(decoder->is_finished());
+    }
+}
+
+TEST_CASE("gzip rejects incomplete or invalid data after a valid member",
+          "[content][decode][gzip][members]") {
+    auto wire = gzip_compress("first");
+    auto second = gzip_compress("second");
+    REQUIRE_FALSE(wire.empty());
+    REQUIRE(second.size() > 8);
+    SECTION("partial header") { second.resize(1); }
+    SECTION("truncated trailer") { second.resize(second.size() - 6); }
+    SECTION("bad CRC") { second[second.size() - 8] ^= 1; }
+    SECTION("bad uncompressed size") { second[second.size() - 4] ^= 1; }
+    SECTION("trailing garbage") { second = {0x61, 0x62}; }
+    wire.insert(wire.end(), second.begin(), second.end());
+    for (size_t step : {size_t(0), size_t(1)}) {
+        CAPTURE(step);
+        auto oc = run_chain({"gzip"}, wire, {}, step);
+        REQUIRE(oc.err);
+        CHECK(oc.err->code() == ErrorCode::ContentDecodingFailed);
+    }
+}
+
+TEST_CASE("gzip members share the response wire and decoded limits",
+          "[content][decode][gzip][members][limits]") {
+    auto wire = gzip_compress("first");
+    const auto second = gzip_compress("second");
+    const size_t split = wire.size();
+    wire.insert(wire.end(), second.begin(), second.end());
+    DecoderLimits limits;
+    limits.max_wire_bytes = wire.size();
+    limits.max_decoded_bytes = 11;
+    auto exact = run_chain({"gzip"}, wire, limits, split);
+    REQUIRE_FALSE(exact.err);
+    CHECK(exact.out == "firstsecond");
+
+    // Each member fits alone, but the second feed crosses the wire limit
+    // before any of its decoded bytes can be delivered.
+    SECTION("wire") { limits.max_wire_bytes = (std::max)(split, second.size()); }
+    SECTION("decoded") { --limits.max_decoded_bytes; }
+    auto over = run_chain({"gzip"}, wire, limits, split);
+    REQUIRE(over.err);
+    CHECK(over.err->code() == ErrorCode::ContentDecodingResourceExceeded);
+    CHECK(over.out == "first");
+}
+
+TEST_CASE("pausing at a gzip member boundary preserves the unread input",
+          "[content][decode][gzip][members][backpressure]") {
+    auto wire = gzip_compress("first");
+    const std::string tail(70000, 'b');
+    const auto second = gzip_compress(tail);
+    wire.insert(wire.end(), second.begin(), second.end());
+    DecoderLimits limits;
+    limits.max_wire_bytes = wire.size();
+    limits.max_decoded_bytes = 5 + tail.size();
+    std::string out;
+    std::optional<Error> err;
+    std::unique_ptr<ContentDecoderChain> chain;
+    chain = make_content_decoder_chain({"gzip"}, [&](const uint8_t* p, size_t n) {
+        out.append(reinterpret_cast<const char*>(p), n);
+        chain->pause();
+        return true;
+    }, limits, &err);
+    REQUIRE(chain);
+    REQUIRE(chain->feed(wire.data(), wire.size()));
+    REQUIRE(out == "first");
+    std::fill(wire.begin(), wire.end(), 0); // the caller can reuse its buffer
+    REQUIRE(chain->flush()); // deferred while paused
+    CHECK_FALSE(chain->is_finished());
+    for (int i = 0; i < 5; ++i) REQUIRE(chain->resume());
+    REQUIRE(chain->flush());
+    CHECK(chain->is_finished());
+    REQUIRE(out.size() == 5 + tail.size());
+    CHECK(out == "first" + tail);
+}
+#endif
 
 TEST_CASE("truncated gzip is a decoding failure, not a short body",
           "[content][decode][gzip]") {

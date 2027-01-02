@@ -70,8 +70,7 @@ namespace megohttp {
             // max_total_connections in idle connections and still hand out more,
             // so the real limit became max_total_connections + idle.
             // (2026-11-13 code review, defect #7.)
-            size_t total = busy_total_;
-            for (const auto& kv : idle_) total += kv.second.size();
+            const size_t total = busy_count() + idle_count();
             if (total >= options_.max_total_connections) return false;
         }
         if (options_.max_connections_per_origin != 0) {
@@ -107,18 +106,34 @@ namespace megohttp {
         if (!owner) return;
         auto it = std::find_if(waiters_.begin(), waiters_.end(),
                                [owner](const Waiter& w) { return w.owner == owner; });
-        if (it != waiters_.end()) waiters_.erase(it);
+        if (it != waiters_.end()) {
+            waiters_.erase(it);
+            waiting_total_.store(waiters_.size(), std::memory_order_relaxed);
+        }
+    }
+
+    inline PooledConnection ConnectionPool::take_idle(IdleMap::iterator it) {
+        auto conn = std::move(it->second.front());
+        it->second.pop_front();
+        if (it->second.empty()) idle_.erase(it);
+        --idle_total_;
+        return conn;
     }
 
     inline void ConnectionPool::acquire_for(const PoolKey& key, const void* owner,
                                             AcquireCallback on_result) {
-        // A delayed timer must never allow a stale connection to be reused.
-        if (!idle_.empty()) sweep_idle(executor_->now());
+        // Preserve eager cleanup (and waiter priority) whenever any stream
+        // may have changed state or the earliest possible expiry was reached.
+        if (!idle_.empty()) {
+            const auto now = executor_->now();
+            if (!oldest_stable_idle_ || (options_.idle_timeout != Duration::zero() &&
+                                        now - *oldest_stable_idle_ >= options_.idle_timeout)) {
+                sweep_idle(now);
+            }
+        }
         auto it = idle_.find(key);
         while (it != idle_.end() && !it->second.empty()) {
-            PooledConnection conn = std::move(it->second.front());
-            it->second.pop_front();
-            if (it->second.empty()) idle_.erase(it);
+            auto conn = take_idle(it);
             if (conn.usable()) {
                 ++conn.generation;
                 // The connection moves from idle to busy: increment counters.
@@ -152,6 +167,7 @@ namespace megohttp {
             return;
         }
         waiters_.push_back(Waiter{key, std::move(on_result), owner});
+        waiting_total_.store(waiters_.size(), std::memory_order_relaxed);
     }
 
     inline void ConnectionPool::serve_waiters() {
@@ -160,13 +176,12 @@ namespace megohttp {
         while (tried < total && !waiters_.empty()) {
             Waiter w = std::move(waiters_.front());
             waiters_.pop_front();
+            waiting_total_.store(waiters_.size(), std::memory_order_relaxed);
             ++tried;
 
             auto it = idle_.find(w.key);
             if (it != idle_.end() && !it->second.empty()) {
-                PooledConnection conn = std::move(it->second.front());
-                it->second.pop_front();
-                if (it->second.empty()) idle_.erase(it);
+                auto conn = take_idle(it);
                 if (conn.usable() && (options_.idle_timeout <= Duration::zero() ||
                     executor_->now() - conn.idle_since < options_.idle_timeout)) {
                     ++conn.generation;
@@ -188,6 +203,7 @@ namespace megohttp {
                     continue;
                 }
                 waiters_.push_back(std::move(w));
+                waiting_total_.store(waiters_.size(), std::memory_order_relaxed);
                 continue;
             }
             if (try_reserve(w.key)) {
@@ -199,10 +215,17 @@ namespace megohttp {
                 continue;
             }
             waiters_.push_back(std::move(w));
+            waiting_total_.store(waiters_.size(), std::memory_order_relaxed);
         }
     }
 
     inline void ConnectionPool::put(PooledConnection conn, bool finished_cleanly) {
+        // A public caller may retain a reference or supply an arbitrary stream.
+        put_impl(std::move(conn), finished_cleanly, false);
+    }
+
+    inline void ConnectionPool::put_impl(PooledConnection&& conn, bool finished_cleanly,
+                                         bool stable_while_idle) {
         const PoolKey key = conn.key;
 
         if (!finished_cleanly || !conn.usable()) {
@@ -211,8 +234,18 @@ namespace megohttp {
             return;
         }
 
-        conn.idle_since = executor_->now();
+        const auto now = executor_->now();
+        conn.idle_since = now;
         idle_[key].push_back(std::move(conn));
+        if (!stable_while_idle) {
+            // Stay conservative until the pool drains, without per-stream flags.
+            oldest_stable_idle_.reset();
+        } else if (idle_count() == 0) {
+            oldest_stable_idle_ = now;
+        } else if (oldest_stable_idle_) {
+            oldest_stable_idle_ = (std::min)(*oldest_stable_idle_, now);
+        }
+        ++idle_total_;
         release_slot(key);
         arm_idle_timer();
     }
@@ -221,6 +254,9 @@ namespace megohttp {
         if (idle_timer_ || idle_.empty() || options_.idle_timeout <= Duration::zero()) return;
         auto oldest = (TimePoint::max)();
         for (const auto& kv : idle_) oldest = (std::min)(oldest, kv.second.front().idle_since);
+        // Reuse this scan to tighten the conservative bound after a sweep.
+        // A delayed timer can cause extra checks but never defer expiry.
+        if (oldest_stable_idle_) oldest_stable_idle_ = oldest;
         const auto elapsed = executor_->now() - oldest;
         const auto delay = (std::max)(Duration::zero(), options_.idle_timeout - elapsed);
         timer_token_ = std::make_shared<int>(0);
@@ -243,6 +279,8 @@ namespace megohttp {
             }
         }
         idle_.clear();
+        idle_total_.store(0, std::memory_order_relaxed);
+        oldest_stable_idle_.reset();
         serve_waiters();
     }
 
@@ -257,6 +295,7 @@ namespace megohttp {
                 if (too_old || !c->usable()) {
                     if (c->stream) c->stream->async_close(nullptr);
                     c = dq.erase(c);
+                    --idle_total_;
                     ++closed;
                 } else {
                     ++c;
@@ -273,25 +312,21 @@ namespace megohttp {
     }
 
     inline size_t ConnectionPool::idle_count() const noexcept {
-        std::lock_guard<std::mutex> lk(stats_mutex_);
-        size_t n = 0;
-        for (const auto& kv : idle_) n += kv.second.size();
-        return n;
+        return idle_total_.load(std::memory_order_relaxed);
     }
 
     inline size_t ConnectionPool::busy_count() const noexcept {
-        std::lock_guard<std::mutex> lk(stats_mutex_);
-        return busy_total_;
+        return busy_total_.load(std::memory_order_relaxed);
     }
 
     inline size_t ConnectionPool::waiting_count() const noexcept {
-        std::lock_guard<std::mutex> lk(stats_mutex_);
-        return waiters_.size();
+        return waiting_total_.load(std::memory_order_relaxed);
     }
 
     inline void ConnectionPool::fail_waiters(ErrorCode code, const char* message) {
         std::deque<Waiter> pending = std::move(waiters_);
         waiters_.clear();
+        waiting_total_.store(0, std::memory_order_relaxed);
         for (auto& w : pending) {
             if (w.callback) {
                 w.callback(Result<PooledConnection>{

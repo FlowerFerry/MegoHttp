@@ -10,9 +10,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -300,6 +302,231 @@ private:
 };
 
 } // namespace
+
+#if defined(MGHTTP_INTERNAL_TESTING) && MGHTTP_INTERNAL_TESTING && \
+    (defined(__cpp_rtti) || defined(_CPPRTTI))
+namespace megohttp {
+
+// Leave the real worker stopped until the client has observed an empty queue.
+// No sleep, special files or assumptions about disk/scheduler speed.
+struct FileSourceTestAccess {
+    static std::shared_ptr<FileSource> pending(std::ifstream input = {}) {
+        if (!input.is_open()) input.setstate(std::ios::badbit);
+        auto impl = std::make_shared<FileSource::Impl>(
+            std::move(input), string("controlled input"), FileSource::Options{64, 1},
+            std::nullopt);
+        return std::shared_ptr<FileSource>(new FileSource(std::move(impl)));
+    }
+    static void start(const std::shared_ptr<FileSource>& source) {
+        source->impl_->start(source->impl_);
+    }
+};
+
+} // namespace megohttp
+
+namespace {
+
+struct UploadLoop final : Executor {
+    struct Alarm final : Timer {
+        bool cancelled{false};
+        void cancel() override { cancelled = true; }
+        bool is_cancelled() const noexcept override { return cancelled; }
+    };
+    TimePoint clock{};
+    std::mutex mu;
+    std::condition_variable ready;
+    std::deque<std::function<void()>> tasks;
+    int polls = 0;
+    std::function<void()> timeout;
+
+    void post(std::function<void()> fn) override {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            tasks.push_back(std::move(fn));
+        }
+        ready.notify_one();
+    }
+    bool run_one() {
+        std::unique_lock<std::mutex> lock(mu);
+        if (!ready.wait_for(lock, std::chrono::seconds(5), [&] { return !tasks.empty(); }))
+            return false;
+        auto fn = std::move(tasks.front());
+        tasks.pop_front();
+        lock.unlock();
+        fn();
+        return true;
+    }
+    bool empty() {
+        std::lock_guard<std::mutex> lock(mu);
+        return tasks.empty();
+    }
+    bool is_in_loop_thread() const noexcept override { return false; }
+    TimePoint now() const noexcept override { return clock; }
+    std::shared_ptr<Timer> schedule_after(megohttp::Duration d, std::function<void()> fn) override {
+        if (d == std::chrono::milliseconds(10)) ++polls;
+        else timeout = [this, due = clock + d, fn = std::move(fn)] {
+            clock = due;
+            fn();
+        };
+        return std::make_shared<Alarm>();
+    }
+};
+
+struct UploadStream final : AsyncByteStream {
+    std::string bytes;
+    int reads = 0;
+    void start(ReadyCallback cb) override { cb(VoidResult{}); }
+    void async_read_some(ReadCallback) override { ++reads; }
+    void async_write(const uint8_t* data, size_t n, WriteCallback cb) override {
+        bytes.append(reinterpret_cast<const char*>(data), n);
+        cb(n);
+    }
+    void async_close(CloseCallback cb) override { if (cb) cb(); }
+    bool is_open() const noexcept override { return true; }
+};
+
+} // namespace
+
+TEST_CASE("FileSource wakes a waiting upload without a polling timer",
+          "[file][streaming][file-wake]") {
+    auto loop = std::make_shared<UploadLoop>();
+    auto stream = std::make_shared<UploadStream>();
+    auto state = std::make_shared<detail::RequestState>();
+    state->stream = stream;
+    state->executor = loop;
+    state->options.send_timeout = megohttp::Duration::zero();
+    state->options.recv_timeout = megohttp::Duration::zero();
+    int completions = 0;
+    Error error;
+    state->on_complete = [&](Result<Response> r) {
+        ++completions;
+        if (!r) error = r.error();
+    };
+    auto exchange = std::make_shared<detail::Exchange>(state);
+    std::weak_ptr<detail::Exchange> weak = exchange;
+    state->on_terminal_cleanup = [weak] {
+        if (auto ex = weak.lock()) ex->clear_pause_hold();
+    };
+    auto source = FileSourceTestAccess::pending();
+    REQUIRE(source->attach_to(state->request));
+    REQUIRE_FALSE(state->request.is_body_replayable());
+
+    SECTION("queued data and EOF survive a copied BodySource and disabled timers") {
+        const auto path = temp_path("wake");
+        const auto bytes = make_pattern(128);
+        write_file(path, bytes);
+        std::ifstream input(path, std::ios::binary);
+        REQUIRE(input);
+        source = FileSourceTestAccess::pending(std::move(input));
+        Request request;
+        request.set_body_source(source->body_source());
+        state->request = request;
+        exchange->send_body_streaming();
+        REQUIRE(loop->polls == 0);
+        exchange.reset();
+        REQUIRE_FALSE(weak.expired());
+        FileSourceTestAccess::start(source);
+        // Two full chunks and the separate EOF can need at most three wakes.
+        for (int i = 0; i < 3 && !stream->reads; ++i) REQUIRE(loop->run_one());
+        CHECK(stream->reads == 1);
+        CHECK(stream->bytes == std::string(bytes.begin(), bytes.end()));
+        CHECK(weak.expired());
+        // The detached worker may still be unwinding the last read on Windows.
+        for (int i = 0; i < 100 && std::remove(path.c_str()) != 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    SECTION("read failure is delivered on the executor") {
+        exchange->send_body_streaming();
+        REQUIRE(loop->polls == 0);
+        exchange.reset();
+        FileSourceTestAccess::start(source); // badbit, not EOF
+        REQUIRE(loop->run_one());
+        CHECK(completions == 1);
+        CHECK(error.code() == ErrorCode::Unknown);
+        CHECK(error.phase() == ErrorPhase::Send);
+        CHECK(weak.expired());
+    }
+    SECTION("close wakes once and ends a chunked body with its trailer") {
+        state->body_chunked = true;
+        state->declared_trailer_names.emplace_back("X-Final");
+        state->request_trailers.add("X-Final", "yes");
+        exchange->send_body_streaming();
+        REQUIRE(loop->polls == 0);
+        source->close();
+        source->close();
+        CHECK(stream->bytes.empty());
+        REQUIRE(loop->run_one());
+        CHECK(stream->bytes == "0\r\nX-Final: yes\r\n\r\n");
+        CHECK(stream->reads == 1);
+        CHECK(loop->empty());
+    }
+    SECTION("a queued wake after cancellation cannot write to the retired stream") {
+        exchange->send_body_streaming();
+        REQUIRE(loop->polls == 0);
+        source->close();
+        state->finish(Error{ErrorCode::Cancelled, ErrorPhase::None, string("cancelled")});
+        REQUIRE(loop->run_one());
+        CHECK(stream->reads == 0);
+        CHECK(completions == 1);
+        CHECK(error.code() == ErrorCode::Cancelled);
+    }
+    SECTION("100 Continue and idle timeout while waiting for the worker") {
+        state->options.send_timeout = std::chrono::seconds(1);
+        exchange->start("head", true);
+        CHECK(stream->bytes == "head");
+        REQUIRE(exchange->on_informational(100));
+        REQUIRE(loop->polls == 0);
+        REQUIRE(loop->timeout);
+        auto fire = std::move(loop->timeout);
+        fire();
+        CHECK(completions == 1);
+        CHECK(error.code() == ErrorCode::TimeoutSend);
+        source->close();
+        if (!loop->empty()) REQUIRE(loop->run_one());
+        CHECK(completions == 1);
+        CHECK(stream->bytes == "head");
+    }
+    SECTION("cancellation releases the wait even before the reader returns") {
+        exchange->send_body_streaming();
+        REQUIRE(loop->polls == 0);
+        state->finish(Error{ErrorCode::Cancelled, ErrorPhase::None, string("cancelled")});
+        exchange.reset();
+        REQUIRE(weak.expired());
+        auto next = std::make_shared<detail::RequestState>();
+        next->executor = loop;
+        next->stream = stream;
+        next->options.recv_timeout = megohttp::Duration::zero();
+        REQUIRE(source->attach_to(next->request));
+        auto retry = std::make_shared<detail::Exchange>(next);
+        retry->send_body_streaming();
+        REQUIRE(loop->polls == 0);
+        source->close();
+        REQUIRE(loop->run_one());
+        CHECK(stream->reads == 1);
+        CHECK(completions == 1);
+        CHECK(loop->empty());
+    }
+    SECTION("a previous attempt cannot wake a redirected request") {
+        exchange->send_body_streaming();
+        REQUIRE(loop->polls == 0);
+        source->close();
+        state->request.clear_body();
+        state->release_attempt(false);
+        REQUIRE(loop->run_one());
+        CHECK(stream->reads == 0);
+        state->finish(Error{ErrorCode::Cancelled, ErrorPhase::None, string("cancelled")});
+    }
+    SECTION("replacing the source with an ordinary callback keeps timer fallback") {
+        state->request.set_body_source([]() -> Result<std::pair<string_view, bool>> {
+            return std::make_pair(string_view{}, false);
+        });
+        exchange->send_body_streaming();
+        CHECK(loop->polls == 1);
+        return;
+    }
+    CHECK(loop->polls == 0);
+}
+#endif
 
 TEST_CASE("FileSource streams a file without doing reads in BodySource",
           "[file][streaming][source]") {
